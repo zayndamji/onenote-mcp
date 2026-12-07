@@ -110,17 +110,36 @@ def get_page_text(page_id: str) -> list:
     return _with_notice({**_page_info(page), "text": "\n".join(lines)})
 
 
-def _image_result(ink, page_meta: dict, part: int) -> list:
+MIN_ZOOM, MAX_ZOOM = 1.0, 3.0
+BASE_PPI, BASE_PART, BASE_MARGIN = 100, 1100, 40  # zoom 1: 8.5 x 11 in at 100 px per inch
+
+
+def _geometry(zoom: float) -> dict:
+    """Render settings for a zoom level. A part stays a letter-size slice at every zoom, so
+    part numbers do not change; only the pixels per inch do."""
+    return {"px_per_inch": round(BASE_PPI * zoom), "part_height": round(BASE_PART * zoom),
+            "margin": round(BASE_MARGIN * zoom)}
+
+
+def _zoom_error(zoom: float) -> str | None:
+    if not MIN_ZOOM <= zoom <= MAX_ZOOM:
+        return f"zoom must be from {MIN_ZOOM:g} to {MAX_ZOOM:g} (1 is 100 px per inch)."
+    return None
+
+
+def _image_result(ink, page_meta: dict, part: int, zoom: float = 1.0) -> list:
     if not ink.strokes:
         return _with_notice({**page_meta, "message": "This page has no ink in the cache. Try get_page_text."})
     header = Header(page_meta.get("title") or ink.title, ink.created)
-    *_, parts = layout(ink.strokes, header=header)
+    g = _geometry(zoom)
+    *_, width, height, parts = layout(ink.strokes, g["px_per_inch"], g["part_height"], g["margin"], header=header)
     if not 1 <= part <= parts:
         return _with_notice({**page_meta, "parts": parts,
                              "error": f"Part {part} does not exist: this page has {parts} part{'s' if parts != 1 else ''} "
                                       f"(1 to {parts})."})
-    meta = {**page_meta, "part": part, "parts": parts, "version_time": _iso(ink.version_time),
-            "strokes": len(ink.strokes),
+    meta = {**page_meta, "part": part, "parts": parts, "zoom": zoom,
+            "image_size": [width, min(g["part_height"], height - (part - 1) * g["part_height"])],
+            "version_time": _iso(ink.version_time), "strokes": len(ink.strokes),
             "note": "Ink plus the page title and date are drawn; other typed text and pictures are not "
                     "(see get_page_text). "
                     "Each part is a letter-size slice, top to bottom."}
@@ -129,13 +148,18 @@ def _image_result(ink, page_meta: dict, part: int) -> list:
         meta["warning"] = f"{missing} pieces of this page could not be read from the cache; some ink may be missing."
     if ink.created:
         meta["created"] = _iso(ink.created.astimezone())
-    return _with_notice(meta, Image(data=render_part(ink.strokes, part, header=header), format="png"))
+    png = render_part(ink.strokes, part, g["px_per_inch"], g["part_height"], header=header, margin=g["margin"])
+    return _with_notice(meta, Image(data=png, format="png"))
 
 
 @mcp.tool(structured_output=False)
-def get_page_image(page_id: str, part: int = 1) -> list:
+def get_page_image(page_id: str, part: int = 1, zoom: float = 1.0) -> list:
     """The page's handwriting and drawings as a PNG, one letter-size part at a time.
-    The result says how many parts the page has; request the others with part=2, 3, ..."""
+    The result says how many parts the page has; request the others with part=2, 3, ...
+    zoom (1 to 3) sharpens small writing: 1 is 100 px per inch (850 x 1100 px), 1.4 is about the
+    largest image Claude sees at full size, and each step up costs more image tokens."""
+    if err := _zoom_error(zoom):
+        return _with_notice(err)
     page = _index().page(page_id)
     if page is None:
         return _with_notice(f"No page with ID {page_id}. Use search or list_pages to find page IDs.")
@@ -143,13 +167,15 @@ def get_page_image(page_id: str, part: int = 1) -> list:
     if f is None:
         return _with_notice({**_page_info(page), "message": "This page is not in OneNote's cache on this Mac. "
                              "Open it once in OneNote, then try again."})
-    return _image_result(_cachedir().page(f), _page_info(page), part)
+    return _image_result(_cachedir().page(f), _page_info(page), part, zoom)
 
 
 @mcp.tool(structured_output=False)
-def current_page(part: int = 0) -> list:
+def current_page(part: int = 0, zoom: float = 1.0) -> list:
     """The page the user is writing on right now: the most recently changed page in the cache.
-    part=0 (default) returns the last part, where new writing usually is."""
+    part=0 (default) returns the last part, where new writing usually is. zoom as in get_page_image."""
+    if err := _zoom_error(zoom):
+        return _with_notice(err)
     cache = _cachedir()
     files = cache.page_files()
     if not files:
@@ -161,8 +187,10 @@ def current_page(part: int = 0) -> list:
     page = next((p for p in pages if p.id in ids), None)
     meta = _page_info(page) if page else {"id": None, "title": ink.title, "note": "Not in the search index yet."}
     if part == 0 and ink.strokes:
-        part = layout(ink.strokes, header=Header(meta.get("title") or ink.title, ink.created))[-1]
-    return _image_result(ink, meta, part or 1)
+        g = _geometry(zoom)
+        part = layout(ink.strokes, g["px_per_inch"], g["part_height"], g["margin"],
+                      header=Header(meta.get("title") or ink.title, ink.created))[-1]
+    return _image_result(ink, meta, part or 1, zoom)
 
 
 def main() -> None:

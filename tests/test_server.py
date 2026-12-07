@@ -101,3 +101,17 @@ def test_notice_says_why_the_copier_stopped(snap):
     assert "ended without stopping cleanly (killed or crashed)" in server.status()[0]
     beat(snap, when=datetime(2020, 1, 1, tzinfo=timezone.utc))
     assert "is open but has not checked in" in server.status()[0]
+
+
+def test_zoom_sharpens_without_changing_parts(snap):
+    beat(snap)
+    meta1, img1 = server.get_page_image(PAGE_GUID, part=2)
+    meta2, img2 = server.get_page_image(PAGE_GUID, part=2, zoom=1.5)
+    assert meta1["parts"] == meta2["parts"] == 2 and meta2["zoom"] == 1.5
+    from PIL import Image as PILImage
+    import io
+    w1, w2 = (PILImage.open(io.BytesIO(i.data)).size for i in (img1, img2))
+    assert w2 == tuple(meta2["image_size"]) and abs(w2[0] - 1.5 * w1[0]) <= 2
+    assert server.get_page_image(PAGE_GUID, zoom=4)[0].startswith("zoom must be from 1 to 3")
+    meta3, _ = server.current_page(zoom=2)
+    assert meta3["part"] == meta3["parts"] == 2

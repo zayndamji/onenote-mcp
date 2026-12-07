@@ -112,8 +112,8 @@ def _draw_stroke(draw: ImageDraw.ImageDraw, pts: list[tuple[float, float]], colo
 
 
 def render_part(strokes: list[Stroke], part: int, px_per_inch: int = 100, part_height: int = 1100,
-                header: Header | None = None) -> bytes:
-    scale, ox, oy, width, height, parts = layout(strokes, px_per_inch, part_height, header=header)
+                header: Header | None = None, margin: int = 40) -> bytes:
+    scale, ox, oy, width, height, parts = layout(strokes, px_per_inch, part_height, margin, header=header)
     if not 1 <= part <= parts:
         raise ValueError(f"part must be 1 to {parts}")
     top = (part - 1) * part_height

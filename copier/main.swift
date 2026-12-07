@@ -271,6 +271,16 @@ func removeHeartbeat() {
     unlink(destRoot + "/heartbeat.json")
 }
 
+// Records why the copier stopped, so the MCP server can tell a clean stop from the copier
+// being killed. Removed when the copier starts.
+func writeStopRecord(signal sig: Int32) {
+    let names: [Int32: String] = [SIGINT: "SIGINT", SIGTERM: "SIGTERM", SIGHUP: "SIGHUP"]
+    let record: [String: Any] = ["time": iso.string(from: Date()), "signal": names[sig] ?? "\(sig)"]
+    if let data = try? JSONSerialization.data(withJSONObject: record, options: [.sortedKeys]) {
+        try? data.write(to: URL(fileURLWithPath: destRoot + "/stopped.json"), options: .atomic)
+    }
+}
+
 // Changes when any database, or its WAL or rollback journal, changes.
 func signature(of databases: [String]) -> String {
     var parts: [String] = []
@@ -484,8 +494,9 @@ func run() -> Int32 {
     let interval = 60.0 / Double(opts.maxPerMinute)
     print("  copies when OneNote's files change, at most \(opts.maxPerMinute) times a minute. Ctrl+C stops.")
     for sig in [SIGINT, SIGTERM, SIGHUP] {
-        signal(sig) { _ in stopRequested = 1 }
+        signal(sig) { s in stopRequested = s }
     }
+    unlink(destRoot + "/stopped.json")
 
     var lastSignature = ""
     var lastCopy = Date.distantPast
@@ -518,6 +529,7 @@ func run() -> Int32 {
         for _ in 0..<4 where stopRequested == 0 { usleep(250_000) }
     }
     removeHeartbeat()
+    writeStopRecord(signal: Int32(stopRequested))
     print("\(timestamp()) stopped")
     return 0
 }

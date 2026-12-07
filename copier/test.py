@@ -7,6 +7,7 @@ so the real binary and OneNote's files are never touched.
 """
 
 import os
+import json
 import signal
 import sqlite3
 import subprocess
@@ -80,6 +81,7 @@ def main():
 
     # Loop: copies at start, picks up a change, then stops cleanly on Ctrl+C sent to the parent.
     copy.unlink()
+    (dest / "stopped.json").write_text('{"signal": "SIGINT", "time": "old"}')  # from an earlier run
     proc = subprocess.Popen([str(exe), "--max-per-minute", "60"], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
@@ -87,6 +89,7 @@ def main():
         writer.execute("INSERT INTO PageElements VALUES (3, 'second line')")
         assert wait_for(lambda: len(rows(copy, "SELECT Text FROM PageElements")) == 2), "change not copied"
         assert wait_for(lambda: (dest / "heartbeat.json").exists()), "no heartbeat while running"
+        assert not (dest / "stopped.json").exists(), "stop record kept after starting"
         (source / cache_rel).write_bytes(b"second version" * 100)
         assert wait_for(lambda: (dest / cache_rel).read_bytes() == b"second version" * 100), "cache change not copied"
         (source / cache_rel.parent / "header").unlink()
@@ -99,6 +102,8 @@ def main():
     assert proc.returncode == 0, (proc.returncode, stderr)
     assert "stopped" in stdout, stdout
     assert not (dest / "heartbeat.json").exists(), "heartbeat left behind after stopping"
+    stop = json.loads((dest / "stopped.json").read_text())
+    assert stop["signal"] == "SIGINT" and stop["time"], stop
     assert stdout.count("copied 1 database") >= 2, stdout
 
     # Missing source folder: clear message, exit 1.

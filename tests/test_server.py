@@ -75,3 +75,28 @@ def test_current_page_defaults_to_last_part(snap):
     beat(snap)
     meta, img = server.current_page()
     assert meta["title"] == "Fixture page" and meta["part"] == meta["parts"] == 2
+
+
+def test_part_out_of_range_is_an_error(snap):
+    beat(snap)
+    out = server.get_page_image(PAGE_GUID, part=9)
+    assert len(out) == 1 and out[0]["error"] == "Part 9 does not exist: this page has 2 parts (1 to 2)."
+    assert "error" in server.get_page_image(PAGE_GUID, part=0)[0]
+
+
+def test_stale_results_are_marked_inside(snap):
+    meta, img = server.get_page_image(PAGE_GUID)[1:]
+    assert meta["stale_snapshot"].startswith("Old snapshot: the copier is not running")
+    beat(snap)
+    assert "stale_snapshot" not in server.get_page_image(PAGE_GUID)[0]
+
+
+def test_notice_says_why_the_copier_stopped(snap):
+    (snap / "stopped.json").write_text(json.dumps({"signal": "SIGHUP", "time": datetime.now(timezone.utc).isoformat()}))
+    assert "stopped because its Terminal window was closed" in server.status()[0]
+    (snap / "stopped.json").write_text(json.dumps({"signal": "SIGINT", "time": datetime.now(timezone.utc).isoformat()}))
+    assert "was stopped with Ctrl+C under a minute ago" in server.status()[0]
+    beat(snap, pid=2 ** 22 + 12345)
+    assert "ended without stopping cleanly (killed or crashed)" in server.status()[0]
+    beat(snap, when=datetime(2020, 1, 1, tzinfo=timezone.utc))
+    assert "is open but has not checked in" in server.status()[0]

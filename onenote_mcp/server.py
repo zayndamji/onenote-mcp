@@ -10,7 +10,7 @@ from mcp.server.mcpserver import Image, MCPServer
 from .cache import CacheDir
 from .render import layout, render_part
 from .searchindex import SearchIndex
-from .snapshot import copier_notice, copier_state, snapshot_dir, version_dir
+from .snapshot import copier_notice, copier_state, snapshot_dir, stale_warning, version_dir
 
 INSTRUCTIONS = """Reads the user's Microsoft OneNote notebooks on this Mac, read-only and fully local.
 Most notes are handwritten on an iPad, so read pages with get_page_image: search and get_page_text
@@ -45,8 +45,12 @@ def _page_info(p) -> dict:
 
 
 def _with_notice(*items) -> list:
+    """Prepends the copier notice, and marks every dict result as stale, while the copier is not running."""
     notice = copier_notice()
-    return ([notice] if notice else []) + list(items)
+    if not notice:
+        return list(items)
+    warning = stale_warning()
+    return [notice] + [{**it, "stale_snapshot": warning} if isinstance(it, dict) else it for it in items]
 
 
 @mcp.tool(structured_output=False)
@@ -110,7 +114,10 @@ def _image_result(ink, page_meta: dict, part: int) -> list:
     if not ink.strokes:
         return _with_notice({**page_meta, "message": "This page has no ink in the cache. Try get_page_text."})
     *_, parts = layout(ink.strokes)
-    part = max(1, min(part, parts))
+    if not 1 <= part <= parts:
+        return _with_notice({**page_meta, "parts": parts,
+                             "error": f"Part {part} does not exist: this page has {parts} part{'s' if parts != 1 else ''} "
+                                      f"(1 to {parts})."})
     meta = {**page_meta, "part": part, "parts": parts, "version_time": _iso(ink.version_time),
             "strokes": len(ink.strokes),
             "note": "Only ink is drawn; typed text and pictures are not (see get_page_text). "

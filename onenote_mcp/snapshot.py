@@ -37,8 +37,26 @@ def _parse_time(s: str | None) -> datetime | None:
         return None
 
 
+def _ago(when: datetime | None) -> str | None:
+    if when is None:
+        return None
+    mins = int((datetime.now(timezone.utc) - when).total_seconds() // 60)
+    if mins < 1:
+        return "under a minute ago"
+    if mins < 60:
+        return f"{mins} min ago"
+    h, m = divmod(mins, 60)
+    if h < 48:
+        return f"{h} h {m} min ago"
+    return f"{h // 24} days ago"
+
+
+STOP_REASONS = {"SIGINT": "was stopped with Ctrl+C", "SIGHUP": "stopped because its Terminal window was closed",
+                "SIGTERM": "was asked to quit"}
+
+
 def copier_state(root: Path | None = None) -> dict:
-    """running, last_copy (ISO time or None), and why it counts as not running."""
+    """running, last_copy (ISO time or None), last_copy_ago, and reason (why it is not running)."""
     root = root or snapshot_dir()
     times = []
     try:
@@ -52,22 +70,34 @@ def copier_state(root: Path | None = None) -> dict:
         mtimes = [f.stat().st_mtime for f in cache.iterdir() if f.is_file()]
         if mtimes:
             times.append(datetime.fromtimestamp(max(mtimes), timezone.utc))
-    last_copy = max(times).isoformat(timespec="seconds") if times else None
+    last = max(times) if times else None
+    state = {"running": False, "last_copy": last.isoformat(timespec="seconds") if last else None,
+             "last_copy_ago": _ago(last), "reason": None}
     try:
         hb = json.loads((root / "heartbeat.json").read_text())
     except (OSError, ValueError):
-        return {"running": False, "last_copy": last_copy, "reason": "no heartbeat"}
+        try:
+            stop = json.loads((root / "stopped.json").read_text())
+            how = STOP_REASONS.get(stop.get("signal"), "was stopped")
+            state["reason"] = f"{how} {_ago(_parse_time(stop.get('time'))) or ''}".strip()
+        except (OSError, ValueError):
+            state["reason"] = "is not running" if last else "has never run"
+        return state
     when = _parse_time(hb.get("time"))
     age = (datetime.now(timezone.utc) - when).total_seconds() if when else None
-    pid_alive = False
     try:
         os.kill(int(hb.get("pid", 0)), 0)
         pid_alive = True
     except (OSError, ValueError):
-        pass
-    running = age is not None and age <= HEARTBEAT_MAX_AGE and pid_alive
-    return {"running": running, "last_copy": last_copy,
-            "reason": None if running else ("copier process gone" if not pid_alive else "heartbeat stale")}
+        pid_alive = False
+    if not pid_alive:
+        # A clean stop removes the heartbeat, so a leftover one means it was killed or crashed.
+        state["reason"] = f"ended without stopping cleanly (killed or crashed) about {_ago(when) or 'a while ago'}"
+    elif age is None or age > HEARTBEAT_MAX_AGE:
+        state["reason"] = f"is open but has not checked in since {_ago(when) or 'a while ago'} (paused or stuck)"
+    else:
+        state["running"] = True
+    return state
 
 
 def copier_notice(root: Path | None = None) -> str | None:
@@ -75,8 +105,17 @@ def copier_notice(root: Path | None = None) -> str | None:
     state = copier_state(root)
     if state["running"]:
         return None
-    when = f"last copied {state['last_copy']}" if state["last_copy"] else "never copied"
-    return ("NOTICE FOR CLAUDE: The OneNote copier is not running, so these notes may be out of date "
-            f"({when}). Tell the user to start it themselves in Terminal with:\n"
+    when = (f"last copied {state['last_copy_ago']} ({state['last_copy']})" if state["last_copy"]
+            else "nothing has been copied yet")
+    return (f"NOTICE FOR CLAUDE: The OneNote copier {state['reason']}, so these notes are an old snapshot "
+            f"({when}) and anything written since is missing. Tell the user to start it themselves in Terminal with:\n"
             f"  {START_COMMAND}\n"
             "Do not start the copier yourself: it has macOS access to other apps' data, so only the user runs it.")
+
+
+def stale_warning(root: Path | None = None) -> str | None:
+    """A one-line warning to put inside each result while the copier is not running."""
+    state = copier_state(root)
+    if state["running"]:
+        return None
+    return f"Old snapshot: the copier {state['reason']}; last copied {state['last_copy_ago'] or 'never'}."

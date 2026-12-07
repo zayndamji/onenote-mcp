@@ -71,7 +71,7 @@ Handwriting is not searched or turned into text. Ask the AI to look at the page 
 
 - The copier copies OneNote's search databases through SQLite's backup API from a read-only connection, and copies each changed cache file. It never changes OneNote's files.
 - It re-launches itself so macOS checks its own privacy permission, not the terminal's. Its source and destination are fixed in the code.
-- While running it writes `heartbeat.json` every 5 seconds. The server uses it to tell whether the copy is current.
+- While running it writes `heartbeat.json` every 5 seconds, and `stopped.json` when it stops. The server uses them to say whether the copy is current and why not.
 - The search index gives page titles, sections, notebooks and typed text. It updates when you switch pages.
 - The page cache holds each page's ink as OneNote file format objects, with several saved copies of each. The server finds the newest saved version of a page, picks the current copy of each object, places each stroke by its container's offset, and draws them with Pillow.
 

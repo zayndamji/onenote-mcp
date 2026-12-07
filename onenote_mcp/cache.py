@@ -46,7 +46,8 @@ EPOCH_1980 = datetime(1980, 1, 1, tzinfo=timezone.utc)
 class Stroke:
     points: list[tuple[int, int]]  # 1/100 mm
     color: tuple[int, int, int]
-    width: float  # 1/100 mm
+    width: float  # 1/100 mm, the pen width at half pressure
+    pressure: list[float] | None = None  # per point, 0 to 1; None when the pen recorded none
 
 
 @dataclass
@@ -208,6 +209,24 @@ def _stroke_props(ob: Obj, index: dict[int, set[int]], parsed: dict[int, Obj]) -
     return next((c.props for c in copies if INKDIMENSIONS in c.props or INKWIDTH in c.props), copies[0].props)
 
 
+NORMAL_PRESSURE = uuid.UUID("7307502d-f9f4-4e18-b3f2-2ce1b1a3610c").bytes_le  # ISF pressure GUID
+PRESSURE_MAX = 32767
+
+
+def _pressure_slot(sp: dict, dims: int) -> tuple[int, int] | None:
+    """(run index, maximum) of the pressure dimension, from InkDimensions entries:
+    [16-byte GUID][i32 min][i32 max][i32 units][f32 resolution]."""
+    d = sp.get(INKDIMENSIONS)
+    if not isinstance(d, bytes):
+        return (2, PRESSURE_MAX) if dims >= 3 else None
+    for k in range(dims):
+        e = d[32 * k:32 * k + 32]
+        if e[:16] == NORMAL_PRESSURE and len(e) == 32:
+            top = struct.unpack_from("<i", e, 20)[0]
+            return k, top if top > 0 else PRESSURE_MAX
+    return None
+
+
 def _stroke(ob: Obj, index: dict[int, set[int]], parsed: dict[int, Obj], box=None) -> Stroke | None:
     """The stroke in its own coordinates, or None if this copy is damaged or lies outside box."""
     data = ob.props.get(INKPATH)
@@ -230,7 +249,12 @@ def _stroke(ob: Obj, index: dict[int, set[int]], parsed: dict[int, Obj], box=Non
     elif any(abs(x) > MAX_COORD or abs(y) > MAX_COORD for x, y in points):
         return None
     color = _colorref(sp[INKCOLOR]) if isinstance(sp.get(INKCOLOR), int) else (0, 0, 0)
-    return Stroke(points, color, width)
+    pressure = None
+    slot = _pressure_slot(sp, dims)
+    if slot:
+        j, top = slot
+        pressure = [min(1.0, max(0.0, p / top)) for p in accumulate(v[j * k:(j + 1) * k])]
+    return Stroke(points, color, width, pressure)
 
 
 def read_page(path: Path) -> PageInk:

@@ -1,6 +1,11 @@
 """Draws a page's strokes as PNG parts, each a letter-size slice of the page (8.5 x 11 in at
 100 px per inch by default), so a long scrolling page comes back in pieces Claude can read.
-Part 1 also shows the page title and date the way OneNote lays them out."""
+Part 1 also shows the page title and date the way OneNote lays them out.
+
+Strokes are drawn like OneNote draws ink: round ends and joins, antialiased, and as wide as the
+pen times twice the pressure (the pen width is the width at half pressure, as in Windows Ink;
+this matched the thickness in OneNote's PDF exports). Pillow lines have no round ends or varying
+width, so each part is drawn SUPERSAMPLE times larger, with a disc at every point, and scaled down."""
 
 from __future__ import annotations
 
@@ -15,6 +20,7 @@ from PIL import Image, ImageDraw, ImageFont
 from .cache import Stroke
 
 UNITS_PER_INCH = 2540  # strokes are in 1/100 mm
+SUPERSAMPLE = 3
 POINT = UNITS_PER_INCH / 72
 
 # OneNote's title area, measured from its PDF exports (page units, 1/100 mm)
@@ -92,24 +98,39 @@ def _draw_header(draw: ImageDraw.ImageDraw, header: Header, scale: float, ox: fl
         draw.text(px(x_time, DATE_BASELINE), time, fill=DATE_GREY, font=f, anchor="ls")
 
 
+def _draw_stroke(draw: ImageDraw.ImageDraw, pts: list[tuple[float, float]], color, widths: list[float]) -> None:
+    """A stroke with round ends and joins and varying width: a disc at every point, joined by
+    segments as wide as the thinner end."""
+    for i, ((x, y), w) in enumerate(zip(pts, widths)):
+        r = w / 2
+        if i:
+            draw.line([pts[i - 1], (x, y)], fill=color, width=max(1, round(min(w, widths[i - 1]))))
+        if r >= 1:
+            draw.ellipse((x - r, y - r, x + r, y + r), fill=color)
+        elif len(pts) == 1:
+            draw.point((x, y), fill=color)
+
+
 def render_part(strokes: list[Stroke], part: int, px_per_inch: int = 100, part_height: int = 1100,
                 header: Header | None = None) -> bytes:
     scale, ox, oy, width, height, parts = layout(strokes, px_per_inch, part_height, header=header)
     if not 1 <= part <= parts:
         raise ValueError(f"part must be 1 to {parts}")
     top = (part - 1) * part_height
-    h = min(part_height, height - top) if part == parts else part_height
-    img = Image.new("RGB", (width, max(h, 1)), "white")
+    h = max(1, min(part_height, height - top) if part == parts else part_height)
+    k = SUPERSAMPLE
+    img = Image.new("RGB", (width * k, h * k), "white")
     draw = ImageDraw.Draw(img)
     if header and top < (HEADER_BOTTOM - oy) * scale:
-        _draw_header(draw, header, scale, ox, oy, top)
+        _draw_header(draw, header, scale * k, ox, oy, top * k)
     for s in strokes:
-        pts = [((x - ox) * scale, (y - oy) * scale - top) for x, y in s.points]
-        if all(py < -20 or py > h + 20 for _, py in pts):
+        pts = [((x - ox) * scale * k, ((y - oy) * scale - top) * k) for x, y in s.points]
+        if all(py < -20 * k or py > (h + 20) * k for _, py in pts):
             continue
-        if len(pts) == 1:
-            pts = pts * 2
-        draw.line(pts, fill=s.color, width=max(1, round(s.width * scale)), joint="curve")
+        w = s.width * scale * k
+        widths = [max(1.0, w * 2 * p) for p in s.pressure] if s.pressure else [max(1.0, w)] * len(pts)
+        _draw_stroke(draw, pts, s.color, widths)
+    img = img.resize((width, h), Image.LANCZOS)
     buf = io.BytesIO()
     img.save(buf, "PNG", optimize=True)
     return buf.getvalue()

@@ -8,7 +8,7 @@ It reads the files the OneNote for Mac app keeps on disk, read-only, and draws h
 
 - Lists notebooks, sections and pages, and the pages edited most recently
 - Searches page titles and typed text
-- Draws a page's handwriting and drawings as PNG images, with pen colour and width, under the page's title and date
+- Draws a page's handwriting and drawings as PNG images like OneNote does: pen colour, pressure-sensitive width, smooth round strokes, under the page's title and date
 - Shows the page you are writing on right now, within about 10 seconds of the app
 - Tells the AI to ask you to start the copier when the copy is out of date
 

@@ -49,6 +49,8 @@ def test_points_and_pen_style(tmp_path):
     assert black.color == (0, 0, 0) and black.width == 75.0
     assert len(by_start[(1000, 40000)].points) == 400  # the large, record-offset-indexed stroke
     assert by_start[(7000, 7000)].points == [(7000, 7000), (7100, 7000)]  # 2-dimension stroke
+    assert by_start[(7000, 7000)].pressure is None  # no pressure recorded: drawn at the pen width
+    assert by_start[(1000, 1000)].pressure == [100 / 32767, 200 / 32767]  # stored as deltas, like x and y
     assert by_start[(3000, 3000)].points[0][1] == 3000  # the damaged newer copy was skipped
 
 

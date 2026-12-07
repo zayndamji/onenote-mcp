@@ -47,7 +47,8 @@ def test_render_parts(tmp_path):
     img = Image.open(io.BytesIO(render_part(strokes, 1)))
     assert img.size == (width, 1100)
     red = Image.open(io.BytesIO(render_part([Stroke([(3000, 3000), (3500, 3600)], (231, 18, 37), 50.0)], 1)))
-    assert (231, 18, 37) in {c for _, c in red.getcolors(1 << 16)}
+    reds = [c for _, c in red.convert("RGB").getcolors(1 << 16) if c[0] > 200 and c[1] < 90 and c[2] < 100]
+    assert reds  # antialiased, so the edges blend with white but the middle stays red
 
 
 def test_header_draws_title_and_date_on_part_one(tmp_path):
@@ -64,3 +65,16 @@ def test_header_draws_title_and_date_on_part_one(tmp_path):
     assert min(sum(c) for c in plain.crop((90, 25, 300, 72)).get_flattened_data()) > 700  # nothing there without it
     part2 = Image.open(io.BytesIO(render_part(strokes, 2, header=hd))).convert("RGB")
     assert part2.size[0] == img.size[0]
+
+
+def test_strokes_are_round_and_follow_pressure():
+    light = Stroke([(2540, 2540), (5080, 2540)], (0, 0, 0), 200.0, [0.25, 0.25])  # 2 mm pen, light
+    firm = Stroke([(2540, 2540), (5080, 2540)], (0, 0, 0), 200.0, [0.75, 0.75])
+    def thickness(st):
+        img = Image.open(io.BytesIO(render_part([st], 1))).convert("L")
+        col = [img.getpixel((150, y)) for y in range(img.height)]
+        return sum(1 for v in col if v < 128)
+    assert thickness(light) < thickness(Stroke(light.points, (0, 0, 0), 200.0)) < thickness(firm)
+    img = Image.open(io.BytesIO(render_part([firm], 1))).convert("L")
+    assert img.getpixel((100 - 4, 100)) < 128  # round cap reaches past the first point
+    assert 0 < img.getpixel((150, 100 - 5)) < 255 or img.getpixel((150, 100 - 4)) < 255  # antialiased edge

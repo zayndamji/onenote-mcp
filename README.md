@@ -1,48 +1,94 @@
 # OneNote MCP
 
-A local MCP server that lets an AI read your Microsoft OneNote notes on macOS.
+A local MCP server that lets an AI read your Microsoft OneNote notes on macOS, handwriting included.
 
-It reads the files the OneNote for Mac app keeps on disk, read-only. Nothing leaves your machine: no Microsoft developer key, no Graph API, no network.
+It reads the files the OneNote for Mac app keeps on disk, read-only, and draws handwritten pages as images. Nothing leaves your machine: no Microsoft developer key, no Graph API, no network.
 
-## Requirements
+## Features
 
-- macOS with OneNote for Mac (Mac App Store version)
-- Xcode command line tools (`swiftc`), to build the copier
+- Lists notebooks, sections and pages, and the pages edited most recently
+- Searches page titles and typed text
+- Draws a page's handwriting and drawings as PNG images, with pen colour and width
+- Shows the page you are writing on right now, within about 10 seconds of the app
+- Tells the AI to ask you to start the copier when the copy is out of date
 
 ## Quick start
 
-A small copier is the only program that touches OneNote's own folder. It copies OneNote's search index to `~/Library/Application Support/OneNote MCP/snapshot/`, and everything else reads that copy.
+1. Build the copier and set up Python:
 
-```sh
-sh copier/build.sh           # builds bin/onenote-copier
-./bin/onenote-copier --once  # copies one time
-./bin/onenote-copier         # keeps copying while OneNote changes its files; Ctrl+C stops
-```
+   ```sh
+   sh copier/build.sh
+   python3 -m venv .venv
+   .venv/bin/pip install -r requirements.txt
+   ```
 
-| Option | What it does |
+2. Start the copier in Terminal and leave it running while you use OneNote. Ctrl+C stops it.
+
+   ```sh
+   ./bin/onenote-copier
+   ```
+
+   The copier is the only program that reads OneNote's folder. It copies OneNote's search index and page cache to `~/Library/Application Support/OneNote MCP/snapshot/`, and the server reads only that copy.
+
+   macOS asks for permission to access other apps' data. To stop it asking on every run, add `bin/onenote-copier` under System Settings, Privacy & Security, Full Disk Access. Grant it to `bin/onenote-copier` only, never to Terminal. Rebuilding the copier needs the grant again.
+
+3. Add the server to your MCP client. For Claude Code:
+
+   ```sh
+   claude mcp add onenote -- "$PWD/.venv/bin/python" -m onenote_mcp
+   ```
+
+   Run this from the repo folder. Other clients take the same command: `<repo>/.venv/bin/python -m onenote_mcp`, over stdio.
+
+| Copier option | What it does |
 | --- | --- |
 | `--once` | Copy one time and exit |
 | `--max-per-minute N` | Copy at most N times a minute while running (1 to 60, default 6) |
 
-If macOS blocks it, the copier prints where to grant access. Grant it to `bin/onenote-copier` only, never to Terminal.
+## Using it
+
+| Tool | What it returns |
+| --- | --- |
+| `status` | Whether the copier is running, when it last copied, and what the copy holds |
+| `list_pages` | Pages with their IDs, filtered by notebook or section |
+| `recent_pages` | Pages edited most recently |
+| `search` | Pages whose title or typed text contains the query words |
+| `get_page_text` | A page's typed text, in page order |
+| `get_page_image` | A page's ink as a PNG, one letter-size part at a time |
+| `current_page` | The page changed most recently, as a PNG |
+
+Handwriting is not searched or turned into text. Ask the AI to look at the page image instead.
 
 ## Development
 
 | Command | What it does |
 | --- | --- |
-| `sh copier/build.sh` | Build the copier |
-| `python3 -I copier/test.py` | Test the copier against a made-up database |
+| `sh copier/build.sh` | Build and sign the copier |
+| `python3 -I copier/test.py` | Test the copier against made-up files |
+| `.venv/bin/python -m pytest -q tests` | Test the server against made-up OneNote data |
 
 ## How it works
 
-- The copier reads OneNote's full-text search index (SQLite) through SQLite's backup API, from a read-only connection, so it never changes OneNote's files.
-- It re-launches itself so macOS checks its own privacy permission, not the terminal's.
-- Its source and destination are fixed in the code. `manifest.json` in the snapshot folder says when each copy was made.
+- The copier copies OneNote's search databases through SQLite's backup API from a read-only connection, and copies each changed cache file. It never changes OneNote's files.
+- It re-launches itself so macOS checks its own privacy permission, not the terminal's. Its source and destination are fixed in the code.
+- While running it writes `heartbeat.json` every 5 seconds. The server uses it to tell whether the copy is current.
+- The search index gives page titles, sections, notebooks and typed text. It updates when you switch pages.
+- The page cache holds each page's ink as OneNote file format objects. The server finds the newest saved version of a page, follows it to the strokes, and draws them with Pillow.
 
 ## Project layout
 
 | Path | What it holds |
 | --- | --- |
-| `copier/main.swift` | The copier |
-| `copier/build.sh` | Builds and signs `bin/onenote-copier` |
-| `copier/test.py` | Copier tests |
+| `copier/` | The copier (Swift), its build script and tests |
+| `onenote_mcp/server.py` | The MCP server and its tools |
+| `onenote_mcp/snapshot.py` | Where the copy lives and whether the copier is running |
+| `onenote_mcp/searchindex.py` | Reads the search index |
+| `onenote_mcp/onestore.py` | Decodes OneNote file format objects and ink paths |
+| `onenote_mcp/cache.py` | Finds pages and strokes in the page cache |
+| `onenote_mcp/render.py` | Draws strokes as PNG parts |
+| `tests/` | Server tests and their made-up fixtures |
+
+## Credits
+
+- Ink path encoding and object layouts follow Microsoft's [MS-ONESTORE](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-onestore/) and [MS-ONE](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-one/) specifications, and the [onenote.rs](https://github.com/msiemens/onenote.rs) parser.
+- Built on the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) and [Pillow](https://python-pillow.org).

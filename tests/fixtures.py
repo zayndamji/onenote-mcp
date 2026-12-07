@@ -1,0 +1,150 @@
+"""Made-up OneNote data for tests: a cache heap file and a search index, built from the layouts
+the decoder expects. Nothing here comes from real notes."""
+
+from __future__ import annotations
+
+import sqlite3
+import struct
+import uuid
+from pathlib import Path
+
+from onenote_mcp.cache import CACHED_TITLE, INKCOLOR, INKDIMENSIONS, INKPATH, INKWIDTH, JCID_PAGE, LAST_MODIFIED
+from onenote_mcp.onestore import encode_ink_path
+
+ELEMENT_CHILDREN = 0x24001C20  # array of object IDs
+INKDATA = 0x20003415           # object ID
+INKSTROKES = 0x24003416        # array of object IDs
+STROKE_PROPS = 0x20003409      # object ID
+BLOB = 0x1C001C30              # byte vector, used to make objects big
+
+PAGE_GUID = "11111111-2222-4333-8444-555555555555"
+SECTION_GUID = "66666666-7777-4888-9999-AAAAAAAAAAAA"
+NOTEBOOK_GUID = "BBBBBBBB-CCCC-4DDD-8EEE-FFFFFFFFFFFF"
+
+
+def obj(oids: list[int], props: list[tuple[int, object]]) -> bytes:
+    out = struct.pack("<I", len(oids) | 1 << 31) + b"".join(struct.pack("<I", i) for i in oids)
+    out += struct.pack("<H", len(props)) + b"".join(struct.pack("<I", pid) for pid, _ in props)
+    for pid, v in props:
+        t = (pid >> 26) & 0x1F
+        if t == 0x5:
+            out += struct.pack("<I", v)
+        elif t == 0x7:
+            out += struct.pack("<I", len(v)) + v
+        elif t == 0x9:
+            out += struct.pack("<I", v)
+        elif t != 0x8:
+            raise ValueError(f"fixture can't encode type {t:#x}")
+    return out
+
+
+class Heap:
+    """Appends records and index pairs the way the cache lays them out."""
+
+    def __init__(self, prefix: int):
+        self.b = bytearray(b"\x00" * 64)
+        self.prefix = prefix
+        self.pairs: list[tuple[int, int]] = []
+
+    def cid(self, n: int) -> int:
+        return self.prefix << 8 | n
+
+    def add(self, n: int | None, jcid: int, body: bytes) -> int:
+        while len(self.b) % 8:
+            self.b.append(0)
+        size8 = (len(body) + 7) & ~7
+        rec = len(self.b)
+        self.b += struct.pack("<II", size8, jcid) + body + b"\x00" * (size8 - len(body))
+        off = rec + 8
+        if n is not None:
+            if len(body) > 1016:
+                v = rec | 3
+            else:
+                v = (off // 8) << 15 | (size8 // 8) << 8 | 0x2C
+            self.pairs.append((self.cid(n), v))
+        return off
+
+    def noise(self, data: bytes) -> None:
+        self.b += data
+
+    def finish(self, extra: bytes = b"") -> bytes:
+        while len(self.b) % 8:
+            self.b.append(0)
+        for i, v in self.pairs:
+            self.b += struct.pack("<II", i, v)
+        return bytes(self.b + extra)
+
+
+def stroke_path(points: list[tuple[int, int]], pressure: bool = True) -> bytes:
+    xs = [points[0][0]] + [b[0] - a[0] for a, b in zip(points, points[1:])]
+    ys = [points[0][1]] + [b[1] - a[1] for a, b in zip(points, points[1:])]
+    return encode_ink_path(xs + ys + ([100] * len(points) if pressure else []))
+
+
+def f32bits(x: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", x))[0]
+
+
+def make_cache_file(path: Path) -> None:
+    """One page with two saved versions. The old version has a stroke the new one erased.
+    The new version adds a red stroke, a large stroke (record-offset index form), a stroke with
+    only x and y (2 dimensions), and a damaged newer copy of the red stroke that must be skipped."""
+    g = uuid.UUID(PAGE_GUID).bytes_le
+    h = Heap(int.from_bytes(g[:3], "little"))
+    h.noise(struct.pack("<II", h.prefix, 0xD1) + g)  # GUID table entry
+    h.add(1, 0x120048, obj([], [(INKWIDTH, f32bits(75.0)), (BLOB, b"x" * 8)]))                      # black pen
+    h.add(2, 0x120048, obj([], [(INKCOLOR, 0x2512E7), (INKWIDTH, f32bits(50.0))]))                    # red pen
+    h.add(3, 0x120048, obj([], [(INKDIMENSIONS, b"d" * 64), (INKWIDTH, f32bits(75.0))]))               # x and y only
+    h.add(10, 0x20047, obj([h.cid(1)], [(INKPATH, stroke_path([(1000, 1000), (2000, 1200)])), (STROKE_PROPS, None)]))
+    h.add(11, 0x20047, obj([h.cid(1)], [(INKPATH, stroke_path([(5000, 9000), (5100, 9100)])), (STROKE_PROPS, None)]))  # erased
+    h.add(12, 0x20047, obj([h.cid(2)], [(INKPATH, stroke_path([(3000, 3000), (3500, 3600)])), (STROKE_PROPS, None)]))
+    big = [(1000 + i * 10, 40000 + (i % 7) * 5) for i in range(400)]
+    h.add(13, 0x20047, obj([h.cid(1)], [(INKPATH, stroke_path(big)), (STROKE_PROPS, None)]))
+    h.add(14, 0x20047, obj([h.cid(3)], [(INKPATH, stroke_path([(7000, 7000), (7100, 7000)], pressure=False)), (STROKE_PROPS, None)]))
+    for d, s in ((20, 10), (21, 11), (22, 12), (23, 13), (24, 14)):
+        h.add(d, 0x2003B, obj([h.cid(s)], [(INKSTROKES, 1)]))
+    for c, d in ((30, 20), (31, 21), (32, 22), (33, 23), (34, 24)):
+        h.add(c, 0x60014, obj([h.cid(d)], [(INKDATA, None), (LAST_MODIFIED, 1)]))
+    h.add(40, 0x6000C, obj([h.cid(30), h.cid(31)], [(ELEMENT_CHILDREN, 2), (LAST_MODIFIED, 1)]))           # old outline
+    h.add(41, 0x6000C, obj([h.cid(30), h.cid(32), h.cid(33), h.cid(34)], [(ELEMENT_CHILDREN, 4), (LAST_MODIFIED, 2)]))  # new outline
+    h.add(None, JCID_PAGE, obj([h.cid(40)], [(ELEMENT_CHILDREN, 1), (LAST_MODIFIED, 1000), (BLOB, b"p" * 1100)]))
+    h.noise(bytes(range(256)) * 3)  # stale bytes between records
+    h.add(None, JCID_PAGE, obj([h.cid(41)], [(ELEMENT_CHILDREN, 1), (LAST_MODIFIED, 2000), (BLOB, b"q" * 1100)]))
+    h.add(50, 0x60030, obj([], [(CACHED_TITLE, "Fixture page".encode("utf-16-le") + b"\x00\x00"), (LAST_MODIFIED, 3)]))
+    h.add(12, 0x20047, obj([h.cid(2)], [(INKPATH, stroke_path([(3000, 90_000_000), (3500, 3600)])), (STROKE_PROPS, None)]))  # damaged copy
+    path.write_bytes(h.finish())
+
+
+def filetime(unix: int) -> int:
+    return (unix + 11_644_473_600) * 10_000_000
+
+
+def make_search_index(path: Path) -> None:
+    con = sqlite3.connect(path)
+    con.executescript("""
+        CREATE TABLE Metadata (rowid INTEGER PRIMARY KEY, SchemaVersion INTEGER);
+        CREATE TABLE Entities (rowid INTEGER PRIMARY KEY, Type INTEGER, GOID TEXT, GUID TEXT,
+            ParentGOID TEXT, Title TEXT, LastModifiedTime INTEGER);
+        CREATE TABLE PageElements (rowid INTEGER PRIMARY KEY, GOID TEXT, Text TEXT, Jcid INTEGER, EntityRowId INTEGER);
+        INSERT INTO Metadata VALUES (1, 13);
+    """)
+    con.execute("INSERT INTO Entities VALUES (1, 4, '{N}{1}', ?, NULL, 'Fixture notebook', ?)", ("{" + NOTEBOOK_GUID + "}", filetime(1_700_000_000)))
+    con.execute("INSERT INTO Entities VALUES (2, 2, '{S}{1}', ?, '{N}{1}', 'Fixture section', ?)", ("{" + SECTION_GUID + "}", filetime(1_700_000_000)))
+    con.execute("INSERT INTO Entities VALUES (3, 1, '{P}{1}', ?, '{S}{1}', 'Fixture page', ?)", ("{" + PAGE_GUID + "}", filetime(1_700_000_500)))
+    con.execute("INSERT INTO Entities VALUES (4, 1, '{Q}{1}', '{99999999-0000-4000-8000-000000000000}', '{S}{1}', 'Other page', ?)", (filetime(1_700_000_100),))
+    rows = [(3, "Fixture page", 393230), (3, "gradient", 131159), (3, "of", 131159), (3, "f", 131159),
+            (3, "typed note here", 393230), (4, "Other page", 393230), (4, "gradient", 131159)]
+    con.executemany("INSERT INTO PageElements (GOID, Text, Jcid, EntityRowId) VALUES ('{E}{1}', ?, ?, ?)",
+                    [(t, j, e) for e, t, j in rows])
+    con.commit()
+    con.close()
+
+
+def make_snapshot(root: Path) -> Path:
+    v = root / "15.0"
+    (v / "cache").mkdir(parents=True)
+    (v / "FullTextSearchIndex").mkdir()
+    make_cache_file(v / "cache" / "00000010.bin")
+    (v / "cache" / "00000011.bin").write_bytes(b"\x00" * 4096)  # a file with no page node
+    make_search_index(v / "FullTextSearchIndex" / "{FIXTURE}{1}.db")
+    return root

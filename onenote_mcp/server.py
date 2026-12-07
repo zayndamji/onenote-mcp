@@ -1,0 +1,157 @@
+"""OneNote MCP server: read-only tools over the copier's snapshot of OneNote for Mac."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+
+from mcp.server.mcpserver import Image, MCPServer
+
+from .cache import CacheDir
+from .render import layout, render_part
+from .searchindex import SearchIndex
+from .snapshot import copier_notice, copier_state, snapshot_dir, version_dir
+
+INSTRUCTIONS = """Reads the user's Microsoft OneNote notebooks on this Mac, read-only and fully local.
+Most notes are handwritten on an iPad, so read pages with get_page_image: search and get_page_text
+only see page titles and typed text, not handwriting.
+Typical flow: list_pages, recent_pages or search to find a page ID, then get_page_image (part 1, 2, ...).
+current_page shows what the user is writing right now.
+If a result starts with a NOTICE FOR CLAUDE, relay it to the user."""
+
+mcp = MCPServer("onenote", instructions=INSTRUCTIONS)
+_cache: CacheDir | None = None
+
+
+def _index() -> SearchIndex:
+    return SearchIndex(version_dir() / "FullTextSearchIndex")
+
+
+def _cachedir() -> CacheDir:
+    global _cache
+    folder = version_dir() / "cache"
+    if _cache is None or _cache.folder != folder:
+        _cache = CacheDir(folder)
+    return _cache
+
+
+def _iso(d: datetime | None) -> str | None:
+    return d.isoformat(timespec="seconds") if d else None
+
+
+def _page_info(p) -> dict:
+    return {"id": p.id, "title": p.title, "section": p.section, "notebook": p.notebook,
+            "last_modified": _iso(p.last_modified)}
+
+
+def _with_notice(*items) -> list:
+    notice = copier_notice()
+    return ([notice] if notice else []) + list(items)
+
+
+@mcp.tool(structured_output=False)
+def status() -> list:
+    """Snapshot freshness and what the snapshot holds. Call when results look stale or empty."""
+    idx = _index()
+    pages = idx.pages()
+    state = copier_state()
+    return _with_notice({
+        "copier_running": state["running"],
+        "last_copy": state["last_copy"],
+        "snapshot": str(snapshot_dir()),
+        "notebooks": sorted({p.notebook for p in pages}),
+        "sections": len({(p.notebook, p.section) for p in pages}),
+        "pages": len(pages),
+        "cache_files": len(_cachedir().files()),
+        "warnings": idx.schema_warnings,
+    })
+
+
+@mcp.tool(structured_output=False)
+def list_pages(notebook: str = "", section: str = "", limit: int = 200) -> list:
+    """Notebooks, sections and pages, with page IDs for the other tools.
+    notebook and section filter by case-insensitive substring."""
+    pages = [p for p in _index().pages()
+             if notebook.lower() in p.notebook.lower() and section.lower() in p.section.lower()]
+    pages.sort(key=lambda p: (p.notebook, p.section, p.title))
+    return _with_notice({"count": len(pages), "truncated": len(pages) > limit,
+                         "pages": [_page_info(p) for p in pages[:limit]]})
+
+
+@mcp.tool(structured_output=False)
+def recent_pages(limit: int = 10) -> list:
+    """Pages edited most recently, newest first (by the search index, which updates on page switch)."""
+    pages = sorted(_index().pages(), key=lambda p: p.last_modified.timestamp() if p.last_modified else 0, reverse=True)
+    return _with_notice({"pages": [_page_info(p) for p in pages[:limit]]})
+
+
+@mcp.tool(structured_output=False)
+def search(query: str, limit: int = 10) -> list:
+    """Find pages by words in their titles or typed text (handwriting is not searched).
+    Ranked by how many query words a page contains."""
+    hits = _index().search(query, limit)
+    return _with_notice({"query": query, "results": [
+        {**_page_info(p), "matched_words": n, "snippet": snip} for p, n, snip in hits]})
+
+
+@mcp.tool(structured_output=False)
+def get_page_text(page_id: str) -> list:
+    """A page's typed text in page order (the first line is the title). Handwriting and drawings
+    are not included: use get_page_image for those."""
+    idx = _index()
+    page = idx.page(page_id)
+    if page is None:
+        return _with_notice(f"No page with ID {page_id}. Use search or list_pages to find page IDs.")
+    lines = [text if kind == "typed" else f"[{kind}] {text}" for kind, text in idx.page_text(page)]
+    return _with_notice({**_page_info(page), "text": "\n".join(lines)})
+
+
+def _image_result(ink, page_meta: dict, part: int) -> list:
+    if not ink.strokes:
+        return _with_notice({**page_meta, "message": "This page has no ink in the cache. Try get_page_text."})
+    *_, parts = layout(ink.strokes)
+    part = max(1, min(part, parts))
+    meta = {**page_meta, "part": part, "parts": parts, "version_time": _iso(ink.version_time),
+            "strokes": len(ink.strokes),
+            "note": "Only ink is drawn; typed text and pictures are not (see get_page_text). "
+                    "Each part is a letter-size slice, top to bottom."}
+    if ink.unresolved_links:
+        meta["warning"] = f"{ink.unresolved_links} links in this page could not be resolved; some ink may be missing."
+    return _with_notice(meta, Image(data=render_part(ink.strokes, part), format="png"))
+
+
+@mcp.tool(structured_output=False)
+def get_page_image(page_id: str, part: int = 1) -> list:
+    """The page's handwriting and drawings as a PNG, one letter-size part at a time.
+    The result says how many parts the page has; request the others with part=2, 3, ..."""
+    page = _index().page(page_id)
+    if page is None:
+        return _with_notice(f"No page with ID {page_id}. Use search or list_pages to find page IDs.")
+    f = _cachedir().file_for_page(page.id)
+    if f is None:
+        return _with_notice({**_page_info(page), "message": "This page is not in OneNote's cache on this Mac. "
+                             "Open it once in OneNote, then try again."})
+    return _image_result(_cachedir().page(f), _page_info(page), part)
+
+
+@mcp.tool(structured_output=False)
+def current_page(part: int = 0) -> list:
+    """The page the user is writing on right now: the most recently changed page in the cache.
+    part=0 (default) returns the last part, where new writing usually is."""
+    cache = _cachedir()
+    files = cache.page_files()
+    if not files:
+        return _with_notice("No pages in the snapshot yet.")
+    newest: Path = max(files, key=lambda f: f.stat().st_mtime)
+    ink = cache.page(newest)
+    pages = _index().pages()
+    ids = cache.guids_in(newest, [p.id for p in pages])
+    page = next((p for p in pages if p.id in ids), None)
+    meta = _page_info(page) if page else {"id": None, "title": ink.title, "note": "Not in the search index yet."}
+    if part == 0 and ink.strokes:
+        part = layout(ink.strokes)[-1]
+    return _image_result(ink, meta, part or 1)
+
+
+def main() -> None:
+    mcp.run("stdio")

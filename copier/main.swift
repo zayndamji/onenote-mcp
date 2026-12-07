@@ -1,0 +1,416 @@
+// onenote-copier: copies OneNote for Mac's full-text search index databases
+// out of OneNote's app container into a folder this project owns, so nothing
+// else (Claude, the MCP server, a terminal) needs Full Disk Access.
+//
+// Only this binary gets Full Disk Access. It re-launches itself with
+// macOS "responsibility" disclaimed, so macOS checks this binary's own
+// permission instead of the terminal's that started it.
+//
+// The source and destination are fixed in the code. The only options are
+// --once and --max-per-minute N.
+
+import Darwin
+import Foundation
+import SQLite3
+
+// MARK: - Fixed paths
+
+func realHome() -> String {
+    // From the user database, not $HOME, so the environment can't redirect paths.
+    guard let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir else {
+        fputs("error: can't find the home folder\n", stderr)
+        exit(1)
+    }
+    return String(cString: dir)
+}
+
+#if COPIER_TEST
+// Test builds only (copier/test.py). Never grant Full Disk Access to a test build.
+let sourceRoot = ProcessInfo.processInfo.environment["COPIER_TEST_SOURCE"]!
+let destRoot = ProcessInfo.processInfo.environment["COPIER_TEST_DEST"]!
+#else
+let sourceRoot = realHome()
+    + "/Library/Containers/com.microsoft.onenote.mac/Data/Library/Application Support/Microsoft User Data/OneNote"
+let destRoot = realHome() + "/Library/Application Support/OneNote MCP/snapshot"
+#endif
+
+let childMarker = "ONENOTE_COPIER_DISCLAIMED"
+
+// MARK: - Options
+
+struct Options {
+    var once = false
+    var maxPerMinute = 6
+}
+
+func parseOptions() -> Options {
+    var opts = Options()
+    var args = CommandLine.arguments.dropFirst()
+    while let arg = args.popFirst() {
+        switch arg {
+        case "--once":
+            opts.once = true
+        case "--max-per-minute":
+            guard let value = args.popFirst(), let n = Int(value), (1...60).contains(n) else {
+                fputs("error: --max-per-minute takes a whole number from 1 to 60\n", stderr)
+                exit(2)
+            }
+            opts.maxPerMinute = n
+        case "-h", "--help":
+            print("""
+            usage: onenote-copier [--once] [--max-per-minute N]
+
+            Copies OneNote's search index databases to
+              \(destRoot)
+            and keeps them updated when OneNote changes them, at most N times a
+            minute (default 6). --once copies one time and exits. Ctrl+C stops.
+            """)
+            exit(0)
+        default:
+            fputs("error: unknown option \(arg) (see --help)\n", stderr)
+            exit(2)
+        }
+    }
+    return opts
+}
+
+// MARK: - Responsibility (which process macOS privacy checks apply to)
+
+func executablePath() -> String {
+    var size: UInt32 = 0
+    _NSGetExecutablePath(nil, &size)
+    var buf = [CChar](repeating: 0, count: Int(size))
+    _NSGetExecutablePath(&buf, &size)
+    var resolved = [CChar](repeating: 0, count: Int(PATH_MAX))
+    if realpath(buf, &resolved) != nil { return String(cString: resolved) }
+    return String(cString: buf)
+}
+
+let RTLD_DEFAULT_HANDLE = UnsafeMutableRawPointer(bitPattern: -2)
+
+func responsiblePid(for pid: pid_t) -> pid_t? {
+    typealias Fn = @convention(c) (pid_t) -> pid_t
+    guard let sym = dlsym(RTLD_DEFAULT_HANDLE, "responsibility_get_pid_responsible_for_pid") else { return nil }
+    return unsafeBitCast(sym, to: Fn.self)(pid)
+}
+
+nonisolated(unsafe) var childPid: pid_t = 0
+
+// Start a copy of this program that macOS treats as responsible for itself,
+// wait for it, and pass on its exit status.
+func relaunchDisclaimed() -> Never {
+    typealias DisclaimFn = @convention(c) (UnsafeMutablePointer<posix_spawnattr_t?>, Int32) -> Int32
+    guard let sym = dlsym(RTLD_DEFAULT_HANDLE, "responsibility_spawnattrs_setdisclaim") else {
+        fputs("error: this macOS can't start a process with its own privacy permissions\n", stderr)
+        exit(1)
+    }
+    let setDisclaim = unsafeBitCast(sym, to: DisclaimFn.self)
+
+    var attr: posix_spawnattr_t?
+    posix_spawnattr_init(&attr)
+    defer { posix_spawnattr_destroy(&attr) }
+    guard setDisclaim(&attr, 1) == 0 else {
+        fputs("error: couldn't set up the relaunch\n", stderr)
+        exit(1)
+    }
+
+    var env = ProcessInfo.processInfo.environment
+    env[childMarker] = "1"
+    let cArgs: [UnsafeMutablePointer<CChar>?] = CommandLine.arguments.map { strdup($0) } + [nil]
+    let cEnv: [UnsafeMutablePointer<CChar>?] = env.map { strdup("\($0.key)=\($0.value)") } + [nil]
+
+    let exe = executablePath()
+    let rc = posix_spawn(&childPid, exe, nil, &attr, cArgs, cEnv)
+    guard rc == 0 else {
+        fputs("error: couldn't relaunch: \(String(cString: strerror(rc)))\n", stderr)
+        exit(1)
+    }
+
+    // Pass stop signals on to the child; it finishes its current copy and exits.
+    for sig in [SIGINT, SIGTERM, SIGHUP] {
+        signal(sig) { s in kill(childPid, s) }
+    }
+    var status: Int32 = 0
+    while waitpid(childPid, &status, 0) == -1 && errno == EINTR {}
+    let termSignal = status & 0x7f
+    exit(termSignal == 0 ? (status >> 8) & 0xff : 128 + termSignal)
+}
+
+// MARK: - Finding the databases
+
+enum SourceProblem: Error {
+    case noPermission
+    case missing
+    case other(String)
+}
+
+func checkSourceReadable() -> SourceProblem? {
+    guard let dir = opendir(sourceRoot) else {
+        switch errno {
+        case EPERM, EACCES: return .noPermission
+        case ENOENT: return .missing
+        default: return .other(String(cString: strerror(errno)))
+        }
+    }
+    closedir(dir)
+    return nil
+}
+
+func isRegularFileInsideSource(_ path: String) -> Bool {
+    var st = stat()
+    guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return false }
+    var resolved = [CChar](repeating: 0, count: Int(PATH_MAX))
+    guard realpath(path, &resolved) != nil else { return false }
+    var rootResolved = [CChar](repeating: 0, count: Int(PATH_MAX))
+    guard realpath(sourceRoot, &rootResolved) != nil else { return false }
+    return String(cString: resolved).hasPrefix(String(cString: rootResolved) + "/")
+}
+
+// Paths relative to sourceRoot, like "15.0/FullTextSearchIndex/abc.db".
+func findDatabases() -> [String] {
+    let fm = FileManager.default
+    guard let children = try? fm.contentsOfDirectory(atPath: sourceRoot) else { return [] }
+    var found: [String] = []
+    for child in children.sorted() {
+        let rel = child + "/FullTextSearchIndex"
+        guard let files = try? fm.contentsOfDirectory(atPath: sourceRoot + "/" + rel) else { continue }
+        for file in files.sorted() where file.hasSuffix(".db") {
+            if isRegularFileInsideSource(sourceRoot + "/" + rel + "/" + file) {
+                found.append(rel + "/" + file)
+            }
+        }
+    }
+    return found
+}
+
+// Changes when any database, or its WAL or rollback journal, changes.
+func signature(of databases: [String]) -> String {
+    var parts: [String] = []
+    for rel in databases {
+        for suffix in ["", "-wal", "-journal"] {
+            var st = stat()
+            if stat(sourceRoot + "/" + rel + suffix, &st) == 0 {
+                parts.append("\(rel)\(suffix):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec):\(st.st_size)")
+            }
+        }
+    }
+    return parts.joined(separator: "|")
+}
+
+// MARK: - Copying
+
+struct CopyResult {
+    let rel: String
+    let bytes: Int64
+    let sourceModified: Date
+}
+
+struct CopyFailure: Error {
+    let message: String
+}
+
+func sqliteMessage(_ db: OpaquePointer?) -> String {
+    db.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "unknown SQLite error"
+}
+
+// A consistent copy through SQLite's online backup, so changes still in the
+// WAL file are included. The source is opened read-only.
+func copyDatabase(_ rel: String) throws -> CopyResult {
+    let src = sourceRoot + "/" + rel
+    let dst = destRoot + "/" + rel
+    let tmp = dst + ".partial"
+    let fm = FileManager.default
+    try fm.createDirectory(atPath: (dst as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+    unlink(tmp)
+
+    var source: OpaquePointer?
+    let uri = URL(fileURLWithPath: src).absoluteString + "?mode=ro"
+    guard sqlite3_open_v2(uri, &source, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else {
+        defer { sqlite3_close(source) }
+        throw CopyFailure(message: "can't open \(rel): \(sqliteMessage(source))")
+    }
+    defer { sqlite3_close(source) }
+    sqlite3_busy_timeout(source, 5000)
+
+    var dest: OpaquePointer?
+    guard sqlite3_open_v2(tmp, &dest, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK else {
+        defer { sqlite3_close(dest) }
+        throw CopyFailure(message: "can't create the copy of \(rel): \(sqliteMessage(dest))")
+    }
+    var destClosed = false
+    defer { if !destClosed { sqlite3_close(dest) }; unlink(tmp) }
+
+    guard let backup = sqlite3_backup_init(dest, "main", source, "main") else {
+        throw CopyFailure(message: "can't start copying \(rel): \(sqliteMessage(dest))")
+    }
+    var rc: Int32 = SQLITE_OK
+    var busyTries = 0
+    repeat {
+        rc = sqlite3_backup_step(backup, -1)
+        if rc == SQLITE_BUSY || rc == SQLITE_LOCKED {
+            busyTries += 1
+            sqlite3_sleep(100)
+        }
+    } while (rc == SQLITE_OK || rc == SQLITE_BUSY || rc == SQLITE_LOCKED) && busyTries < 50
+    sqlite3_backup_finish(backup)
+    guard rc == SQLITE_DONE else {
+        throw CopyFailure(message: "copying \(rel) failed: \(rc == SQLITE_BUSY ? "OneNote kept it locked" : sqliteMessage(dest))")
+    }
+
+    // A plain single-file database, so readers never need -wal or -shm files.
+    sqlite3_exec(dest, "PRAGMA journal_mode=DELETE", nil, nil, nil)
+    sqlite3_close(dest)
+    destClosed = true
+
+    guard rename(tmp, dst) == 0 else {
+        throw CopyFailure(message: "can't move the copy of \(rel) into place: \(String(cString: strerror(errno)))")
+    }
+    let attrs = try fm.attributesOfItem(atPath: dst)
+    var modified = (try? fm.attributesOfItem(atPath: src)[.modificationDate] as? Date) ?? Date.distantPast
+    for suffix in ["-wal", "-journal"] {
+        if let date = try? fm.attributesOfItem(atPath: src + suffix)[.modificationDate] as? Date, date > modified {
+            modified = date
+        }
+    }
+    return CopyResult(rel: rel, bytes: (attrs[.size] as? NSNumber)?.int64Value ?? 0, sourceModified: modified)
+}
+
+let iso: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime]
+    return f
+}()
+
+// manifest.json next to the copies, so readers can say how fresh they are.
+func writeManifest(_ results: [CopyResult], copiedAt: Date) throws {
+    let manifest: [String: Any] = [
+        "copiedAt": iso.string(from: copiedAt),
+        "source": sourceRoot,
+        "databases": results.map {
+            ["path": $0.rel, "bytes": $0.bytes, "sourceModified": iso.string(from: $0.sourceModified)] as [String: Any]
+        },
+    ]
+    let data = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
+    try data.write(to: URL(fileURLWithPath: destRoot + "/manifest.json"), options: .atomic)
+}
+
+func timestamp() -> String {
+    let f = DateFormatter()
+    f.dateFormat = "HH:mm:ss"
+    return "[\(f.string(from: Date()))]"
+}
+
+// Copies every database. Returns true when all of them copied.
+func copyAll(_ databases: [String]) -> Bool {
+    let start = Date()
+    var results: [CopyResult] = []
+    var ok = true
+    for rel in databases {
+        do {
+            results.append(try copyDatabase(rel))
+        } catch let failure as CopyFailure {
+            fputs("\(timestamp()) error: \(failure.message)\n", stderr)
+            ok = false
+        } catch {
+            fputs("\(timestamp()) error: \(rel): \(error.localizedDescription)\n", stderr)
+            ok = false
+        }
+    }
+    if !results.isEmpty {
+        do { try writeManifest(results, copiedAt: start) } catch {
+            fputs("\(timestamp()) error: can't write manifest.json: \(error.localizedDescription)\n", stderr)
+            ok = false
+        }
+        let bytes = results.reduce(Int64(0)) { $0 + $1.bytes }
+        let ms = Int(Date().timeIntervalSince(start) * 1000)
+        let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        print("\(timestamp()) copied \(results.count) database\(results.count == 1 ? "" : "s"), \(size), \(ms) ms")
+    }
+    return ok
+}
+
+// MARK: - Main
+
+nonisolated(unsafe) var stopRequested: Int32 = 0
+
+func explain(_ problem: SourceProblem) {
+    switch problem {
+    case .noPermission:
+        fputs("""
+        Can't read OneNote's folder: macOS blocked it (Operation not permitted).
+        Give Full Disk Access to this program only, not to Terminal:
+          System Settings > Privacy & Security > Full Disk Access > + > \(executablePath())
+        Then run it again. Rebuilding the program means granting it again.
+
+        """, stderr)
+    case .missing:
+        fputs("Can't find OneNote's folder at\n  \(sourceRoot)\nOpen OneNote for Mac once, then run this again.\n", stderr)
+    case .other(let message):
+        fputs("Can't read OneNote's folder: \(message)\n", stderr)
+    }
+}
+
+func run() -> Int32 {
+    let opts = parseOptions()
+    setvbuf(stdout, nil, _IOLBF, 0)
+
+    let mine = getpid()
+    let responsible = responsiblePid(for: mine)
+    print("OneNote copier")
+    print("  from: \(sourceRoot)")
+    print("  to:   \(destRoot)")
+    if let responsible {
+        print(responsible == mine
+              ? "  macOS privacy checks use this program's own permission"
+              : "  warning: macOS privacy checks use process \(responsible)'s permission, not this program's")
+    }
+
+    if let problem = checkSourceReadable() {
+        explain(problem)
+        return 1
+    }
+
+    if opts.once {
+        let databases = findDatabases()
+        if databases.isEmpty {
+            fputs("No FullTextSearchIndex databases found in OneNote's folder.\n", stderr)
+            return 1
+        }
+        return copyAll(databases) ? 0 : 1
+    }
+
+    let interval = 60.0 / Double(opts.maxPerMinute)
+    print("  copies when OneNote's files change, at most \(opts.maxPerMinute) times a minute. Ctrl+C stops.")
+    for sig in [SIGINT, SIGTERM, SIGHUP] {
+        signal(sig) { _ in stopRequested = 1 }
+    }
+
+    var lastSignature = ""
+    var lastCopy = Date.distantPast
+    var warnedEmpty = false
+    while stopRequested == 0 {
+        let databases = findDatabases()
+        if databases.isEmpty {
+            if !warnedEmpty {
+                print("\(timestamp()) no FullTextSearchIndex databases yet, waiting")
+                warnedEmpty = true
+            }
+        } else {
+            warnedEmpty = false
+            let sig = signature(of: databases)
+            if sig != lastSignature && Date().timeIntervalSince(lastCopy) >= interval {
+                lastCopy = Date()
+                if copyAll(databases) { lastSignature = sig }
+            }
+        }
+        // Check for changes about once a second, and for Ctrl+C more often.
+        for _ in 0..<4 where stopRequested == 0 { usleep(250_000) }
+    }
+    print("\(timestamp()) stopped")
+    return 0
+}
+
+if ProcessInfo.processInfo.environment[childMarker] == nil {
+    relaunchDisclaimed()
+}
+exit(run())

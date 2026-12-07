@@ -1,0 +1,101 @@
+"""Tests for onenote-copier against a made-up index database.
+
+Builds a test binary (COPIER_TEST, paths from the environment) in a temp folder,
+so the real binary and OneNote's files are never touched.
+
+  python3 copier/test.py
+"""
+
+import os
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def make_index(path):
+    """A WAL-mode database shaped like OneNote's index, left open so rows stay in the WAL."""
+    path.parent.mkdir(parents=True)
+    db = sqlite3.connect(path, isolation_level=None)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA wal_autocheckpoint=0")
+    db.execute("CREATE TABLE Entities (Type INTEGER, GOID TEXT, ParentGOID TEXT, Title TEXT, LastModifiedTime INTEGER)")
+    db.execute("CREATE TABLE PageElements (EntityRowId INTEGER, Text TEXT)")
+    db.execute("INSERT INTO Entities VALUES (4, 'nb', NULL, 'Test notebook', 0)")
+    db.execute("INSERT INTO Entities VALUES (2, 'sec', 'nb', 'Test section', 0)")
+    db.execute("INSERT INTO Entities VALUES (1, 'pg', 'sec', 'First page', 0)")
+    db.execute("INSERT INTO PageElements VALUES (3, 'hello from the fixture')")
+    return db
+
+
+def rows(path, sql):
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        return con.execute(sql).fetchall()
+    finally:
+        con.close()
+
+
+def wait_for(check, timeout=10):
+    end = time.time() + timeout
+    while time.time() < end:
+        if check():
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def main():
+    tmp = Path(tempfile.mkdtemp(prefix="copier-test-"))
+    exe = tmp / "onenote-copier-test"
+    subprocess.run(["swiftc", "-D", "COPIER_TEST", "-o", str(exe), str(HERE / "main.swift")], check=True)
+
+    source, dest = tmp / "source", tmp / "dest"
+    env = {**os.environ, "COPIER_TEST_SOURCE": str(source), "COPIER_TEST_DEST": str(dest)}
+    rel = Path("15.0/FullTextSearchIndex/test.db")
+    writer = make_index(source / rel)
+    assert (source / f"{rel}-wal").stat().st_size > 0, "fixture rows should still be in the WAL"
+    copy = dest / rel
+
+    # Once: copies, includes WAL rows, leaves a plain single-file database.
+    out = subprocess.run([str(exe), "--once"], env=env, capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "own permission" in out.stdout, out.stdout
+    assert rows(copy, "SELECT Text FROM PageElements") == [("hello from the fixture",)]
+    assert rows(copy, "PRAGMA journal_mode") == [("delete",)]
+    assert not (dest / f"{rel}-wal").exists() and not (dest / f"{rel}.partial").exists()
+    assert (dest / "manifest.json").exists()
+
+    # Loop: copies at start, picks up a change, then stops cleanly on Ctrl+C sent to the parent.
+    copy.unlink()
+    proc = subprocess.Popen([str(exe), "--max-per-minute", "60"], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert wait_for(copy.exists), "first copy not made"
+        writer.execute("INSERT INTO PageElements VALUES (3, 'second line')")
+        assert wait_for(lambda: len(rows(copy, "SELECT Text FROM PageElements")) == 2), "change not copied"
+        proc.send_signal(signal.SIGINT)
+        stdout, stderr = proc.communicate(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert proc.returncode == 0, (proc.returncode, stderr)
+    assert "stopped" in stdout, stdout
+    assert stdout.count("copied 1 database") >= 2, stdout
+
+    # Missing source folder: clear message, exit 1.
+    out = subprocess.run([str(exe), "--once"], capture_output=True, text=True, timeout=30,
+                         env={**env, "COPIER_TEST_SOURCE": str(tmp / "nowhere")})
+    assert out.returncode == 1 and "Can't find OneNote's folder" in out.stderr, out.stderr
+
+    writer.close()
+    print("copier tests passed")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

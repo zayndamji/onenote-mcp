@@ -34,3 +34,6 @@ local/
 
 # Agent worktrees
 .claude/worktrees/
+
+# Built binaries (the copier gets Full Disk Access; rebuild locally)
+bin/

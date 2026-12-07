@@ -61,6 +61,19 @@ def test_cache_dir_finds_page_file(tmp_path):
     assert [f.name for f in cache.page_files()] == ["00000010.bin"]
     assert cache.file_for_page(PAGE_GUID).name == "00000010.bin"
     assert cache.file_for_page("12345678-0000-4000-8000-000000000000") is None
+    assert cache.files_for_pages([PAGE_GUID, "12345678-0000-4000-8000-000000000000"]) == {PAGE_GUID: tmp_path / "00000010.bin"}
+    assert cache.version_time(tmp_path / "00000010.bin") == read_page(tmp_path / "00000010.bin").version_time
+
+
+def test_page_guid_stored_another_way_is_still_found(tmp_path):
+    import struct, uuid
+    make_cache_file(tmp_path / "00000010.bin")
+    g = uuid.UUID(PAGE_GUID).bytes_le
+    b = (tmp_path / "00000010.bin").read_bytes()
+    (tmp_path / "00000010.bin").write_bytes(b.replace(struct.pack("<I", 16) + g, struct.pack("<I", 0xD1) + g))
+    cache = CacheDir(tmp_path)
+    assert cache.files_for_pages([PAGE_GUID]) == {}  # the quick map misses it
+    assert cache.file_for_page(PAGE_GUID).name == "00000010.bin"  # the full scan finds it
 
 
 def test_container_offsets_place_ink(tmp_path):

@@ -109,7 +109,7 @@ def make_cache_file(path: Path) -> None:
     box is not filled in yet."""
     g = uuid.UUID(PAGE_GUID).bytes_le
     h = Heap(int.from_bytes(g[:3], "little"))
-    h.noise(struct.pack("<II", h.prefix, 0xD1) + g)  # GUID table entry
+    h.noise(struct.pack("<II", 0x20, 16) + g)  # the page GUID as a 16-byte value, after its length
     h.add(1, 0x120048, obj([], [(INKWIDTH, f32bits(75.0)), (BLOB, b"x" * 8)]))                      # black pen
     h.add(2, 0x120048, obj([], [(INKCOLOR, 0x2512E7), (INKWIDTH, f32bits(50.0))]))                    # red pen
     h.add(3, 0x120048, obj([], [(INKDIMENSIONS, b"d" * 64), (INKWIDTH, f32bits(75.0))]))               # x and y only
@@ -170,8 +170,8 @@ def make_search_index(path: Path) -> None:
     con.execute("INSERT INTO Entities VALUES (2, 2, '{S}{1}', ?, '{N}{1}', 'Fixture section', ?)", ("{" + SECTION_GUID + "}", filetime(1_700_000_000)))
     con.execute("INSERT INTO Entities VALUES (3, 1, '{P}{1}', ?, '{S}{1}', 'Fixture page', ?)", ("{" + PAGE_GUID + "}", filetime(1_700_000_500)))
     con.execute("INSERT INTO Entities VALUES (4, 1, '{Q}{1}', '{99999999-0000-4000-8000-000000000000}', '{S}{1}', 'Other page', ?)", (filetime(1_700_000_100),))
-    rows = [(3, "Fixture page", 393230), (3, "gradient", 131159), (3, "of", 131159), (3, "f", 131159),
-            (3, "typed note here", 393230), (4, "Other page", 393230), (4, "gradient", 131159)]
+    rows = [(3, "Fixture page", 393230), (3, "gradient...gradlent", 131159), (3, "of...af", 131159), (3, "f", 131159),
+            (3, "typed note here", 393230), (4, "Other page", 393230), (4, "Lagrange...gradient", 131159)]
     con.executemany("INSERT INTO PageElements (GOID, Text, Jcid, EntityRowId) VALUES ('{E}{1}', ?, ?, ?)",
                     [(t, j, e) for e, t, j in rows])
     con.commit()

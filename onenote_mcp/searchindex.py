@@ -3,7 +3,9 @@
 Entities: Type 1 page, 2 section, 4 notebook; a page's ParentGOID is its section's GOID, a
 section's is its notebook's. LastModifiedTime is a Windows FILETIME.
 PageElements: one row per line of typed text, or per word of OneNote's handwriting recognition,
-in rowid order. Only typed text is used here: handwriting is read from page images.
+in rowid order. A handwriting row holds OneNote's guesses for the word, best first, joined by
+"...". Page text is typed text only (handwriting is read from page images), but
+search also matches handwriting guesses, to find pages.
 OneNote writes this index when you switch pages, so it can lag the cache by a page.
 """
 
@@ -20,6 +22,16 @@ JCID_HANDWRITING = 131159  # OneNote's handwriting recognition, a word or two pe
 JCID_IMAGE_TEXT = 393233   # text recognized in an image
 KNOWN_SCHEMA = 13
 KIND = {JCID_TEXT: "typed", JCID_IMAGE_TEXT: "image text"}  # handwriting recognition is left out
+GUESS_SEPARATOR = "..."
+WEIGHT = {"title": 3, "typed": 2, "handwriting": 1}  # a word counts once, at its best place
+
+
+@dataclass
+class Hit:
+    page: "Page"
+    matched_words: int
+    found_in: list[str]  # "title", "typed", "handwriting"
+    snippet: str
 
 
 def filetime(ticks: int | None) -> datetime | None:
@@ -96,45 +108,61 @@ class SearchIndex:
             con.close()
         return [(KIND[j], t) for j, t in rows if t and j in KIND]
 
-    def search(self, query: str, limit: int = 10) -> list[tuple[Page, int, str]]:
-        """Pages ranked by how many query words their title or typed text contains, with a snippet.
+    def search(self, query: str, limit: int = 10, handwriting: bool = True) -> list[Hit]:
+        """Pages ranked by how many query words they contain (in the title, typed text or, with
+        handwriting, any of OneNote's handwriting guesses), then by where the words were found.
         Matching is case-insensitive substring per word."""
-        words = [w for w in query.lower().split() if w]
+        words = [w for w in query.lower().split() if w.replace("%", "").replace("_", "")]
         if not words:
             return []
         pages = {(p.db, p.rowid): p for p in self.pages()}
-        scores: dict[tuple[Path, int], list] = {}
+        # page -> word -> places found; page -> first matching element per kind (for the snippet)
+        found: dict[tuple[Path, int], dict[str, set[str]]] = {}
+        first: dict[tuple[Path, int], dict[str, int]] = {}
+        kinds = [(JCID_TEXT, "typed"), (JCID_IMAGE_TEXT, "typed")] + ([(JCID_HANDWRITING, "handwriting")] if handwriting else [])
+        jcids = {j: k for j, k in kinds}
         for db in self._dbs():
             con = self._connect(db)
             try:
                 for w in words:
                     like = f"%{w.replace('%', '').replace('_', '')}%"
                     for rowid, in con.execute("SELECT rowid FROM Entities WHERE Type = 1 AND lower(Title) LIKE ?", (like,)):
-                        s = scores.setdefault((db, rowid), [set(), 0, None])
-                        s[0].add(w); s[1] += 3
-                    for erow, elem in con.execute("SELECT EntityRowId, rowid FROM PageElements "
-                                                  "WHERE Jcid IN (?, ?) AND lower(Text) LIKE ?",
-                                                  (JCID_TEXT, JCID_IMAGE_TEXT, like)):
-                        s = scores.setdefault((db, erow), [set(), 0, None])
-                        s[0].add(w); s[1] += 1
-                        s[2] = s[2] or elem
+                        found.setdefault((db, rowid), {}).setdefault(w, set()).add("title")
+                    q = (f"SELECT EntityRowId, rowid, Jcid FROM PageElements WHERE Jcid IN ({','.join('?' * len(jcids))}) "
+                         "AND lower(Text) LIKE ? ORDER BY rowid")
+                    for erow, elem, jcid in con.execute(q, (*jcids, like)):
+                        kind = jcids[jcid]
+                        found.setdefault((db, erow), {}).setdefault(w, set()).add(kind)
+                        first.setdefault((db, erow), {}).setdefault(kind, elem)
             finally:
                 con.close()
-        ranked = sorted(((k, v) for k, v in scores.items() if k in pages), key=lambda kv: (-len(kv[1][0]), -kv[1][1]))
+
+        def rank(key):
+            ws = found[key]
+            score = sum(max(WEIGHT[k] for k in places) for places in ws.values())
+            p = pages[key]
+            return (-len(ws), -score, -(p.last_modified.timestamp() if p.last_modified else 0))
+
         out = []
-        for (db, rowid), (matched, hits, elem) in ranked[:limit]:
-            out.append((pages[(db, rowid)], len(matched), self._snippet(db, rowid, elem)))
+        for key in sorted((k for k in found if k in pages), key=rank)[:limit]:
+            places = set().union(*found[key].values())
+            elems = first.get(key, {})
+            kind = "typed" if "typed" in elems else "handwriting" if "handwriting" in elems else None
+            snippet = self._snippet(key[0], key[1], elems[kind], kind) if kind else ""
+            out.append(Hit(pages[key], len(found[key]), [k for k in WEIGHT if k in places], snippet))
         return out
 
-    def _snippet(self, db: Path, page_rowid: int, elem: int | None, around: int = 8) -> str:
-        if elem is None:
-            return ""
+    def _snippet(self, db: Path, page_rowid: int, elem: int, kind: str, around: int = 8) -> str:
+        jcids = (JCID_TEXT, JCID_IMAGE_TEXT) if kind == "typed" else (JCID_HANDWRITING, JCID_HANDWRITING)
         con = self._connect(db)
         try:
             rows = con.execute(
                 "SELECT Text FROM PageElements WHERE EntityRowId = ? AND rowid BETWEEN ? AND ? "
                 "AND Jcid IN (?, ?) ORDER BY rowid",
-                (page_rowid, elem - around, elem + around, JCID_TEXT, JCID_IMAGE_TEXT)).fetchall()
+                (page_rowid, elem - around, elem + around, *jcids)).fetchall()
         finally:
             con.close()
-        return " ".join(t for t, in rows if t)[:300]
+        if kind == "typed":
+            return " ".join(t for t, in rows if t)[:300]
+        guesses = " ".join(t.split(GUESS_SEPARATOR)[0] for t, in rows if t)
+        return ("Handwriting, OneNote's best guesses: " + guesses)[:300]

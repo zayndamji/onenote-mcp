@@ -112,9 +112,10 @@ def _draw_stroke(draw: ImageDraw.ImageDraw, pts: list[tuple[float, float]], colo
 
 
 def render_window(strokes: list[Stroke], left: int, top: int, width: int, height: int,
-                  px_per_inch: int = 100, header: Header | None = None) -> bytes:
+                  px_per_inch: int = 100, header: Header | None = None, min_width_px: float = 1 / SUPERSAMPLE) -> bytes:
     """Any rectangle of the page as a PNG. left and top are pixels at px_per_inch from the page
-    origin that layout() uses, so a part is the window (0, (part - 1) * part_height)."""
+    origin that layout() uses, so a part is the window (0, (part - 1) * part_height).
+    min_width_px keeps strokes at least that wide, so ink stays visible in small images."""
     scale, ox, oy, *_ = layout(strokes, px_per_inch, header=header)
     k = SUPERSAMPLE
     width, height = max(1, width), max(1, height)
@@ -128,7 +129,8 @@ def render_window(strokes: list[Stroke], left: int, top: int, width: int, height
         if all(py < -pad or py > height * k + pad for _, py in pts) or all(px < -pad or px > width * k + pad for px, _ in pts):
             continue
         w = s.width * scale * k
-        widths = [max(1.0, w * 2 * p) for p in s.pressure] if s.pressure else [max(1.0, w)] * len(pts)
+        least = max(1.0, min_width_px * k)
+        widths = [max(least, w * 2 * p) for p in s.pressure] if s.pressure else [max(least, w)] * len(pts)
         _draw_stroke(draw, pts, s.color, widths)
     img = img.resize((width, height), Image.LANCZOS)
     buf = io.BytesIO()

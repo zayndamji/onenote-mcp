@@ -33,10 +33,21 @@ def test_page_text_in_order(tmp_path):
 
 def test_search_ranks_by_matched_words(tmp_path):
     hits = index(tmp_path).search("Typed NOTE page")
-    assert [(p.title, n) for p, n, _ in hits] == [("Fixture page", 3), ("Other page", 1)]
-    assert "typed note here" in hits[0][2]
-    assert index(tmp_path).search("gradient") == []  # only in handwriting recognition
+    assert [(h.page.title, h.matched_words) for h in hits] == [("Fixture page", 3), ("Other page", 1)]
+    assert hits[0].found_in == ["title", "typed"] and "typed note here" in hits[0].snippet
     assert index(tmp_path).search("nothing-like-this") == []
+
+
+def test_search_matches_handwriting_guesses(tmp_path):
+    hits = index(tmp_path).search("gradient")
+    assert {h.page.title for h in hits} == {"Fixture page", "Other page"}
+    assert all(h.found_in == ["handwriting"] for h in hits)
+    snip = next(h.snippet for h in hits if h.page.title == "Other page")
+    assert snip == "Handwriting, OneNote's best guesses: Lagrange"  # first guess of each word
+    assert index(tmp_path).search("gradlent")[0].page.title == "Fixture page"  # any guess matches
+    assert index(tmp_path).search("gradient", handwriting=False) == []
+    # typed text outranks handwriting for the same number of words
+    assert [h.page.title for h in index(tmp_path).search("typed gradient")][0] == "Fixture page"
 
 
 def test_render_parts(tmp_path):

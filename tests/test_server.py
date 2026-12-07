@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 
 import pytest
 from mcp.server.mcpserver import Image
+from mcp.server.mcpserver.exceptions import ToolError
 
 from onenote_mcp import server
 from onenote_mcp.snapshot import START_COMMAND
@@ -44,16 +45,43 @@ def test_no_notice_while_copier_runs(snap):
     assert len(out) == 1 and out[0]["copier_running"] is True and out[0]["pages"] == 2
 
 
+def pages_of(listing):
+    lines = [line for secs in listing["notebooks"].values() for ps in secs.values() for line in ps]
+    return [dict(zip(("title", "id", "last_modified"), line.split(" | "))) for line in lines]
+
+
 def test_list_search_text(snap):
     beat(snap)
-    pages = server.list_pages(notebook="fixture")[0]["pages"]
-    assert {p["title"] for p in pages} == {"Fixture page", "Other page"}
+    out = server.list_pages(notebook="fixture")[0]
+    assert list(out["notebooks"]) == ["Fixture notebook"]
+    assert list(out["notebooks"]["Fixture notebook"]) == ["Fixture section"]
+    assert {p["title"] for p in pages_of(out)} == {"Fixture page", "Other page"}
+    page2 = server.list_pages(limit=1, offset=1)[0]
+    assert page2["shown"] == 1 and not page2["truncated"] and pages_of(page2)[0]["title"] == "Other page"
+    assert server.list_pages(limit=1)[0]["truncated"]
     hits = server.search("typed note")[0]["results"]
-    assert hits[0]["id"] == PAGE_GUID.upper()
+    assert hits[0]["id"] == PAGE_GUID.upper() and hits[0]["found_in"] == ["typed"]
+    assert {h["title"] for h in server.search("gradient")[0]["results"]} == {"Fixture page", "Other page"}
     text = server.get_page_text(PAGE_GUID)[0]["text"]
     assert text == "Fixture page\ntyped note here"
     assert server.recent_pages(1)[0]["pages"][0]["title"] == "Fixture page"
 
+
+def test_list_sections(snap):
+    beat(snap)
+    nb = server.list_sections()[0]["notebooks"]
+    assert nb == [{"notebook": "Fixture notebook", "sections": [
+        {"section": "Fixture section", "pages": 2, "last_modified": nb[0]["sections"][0]["last_modified"]}]}]
+    assert nb[0]["sections"][0]["last_modified"].startswith("2023-11-1")
+
+
+def test_recent_pages_since(snap):
+    beat(snap)
+    out = server.recent_pages(since="2023-11-14T22:18:00+00:00")[0]  # between the two pages' edits
+    assert [p["title"] for p in out["pages"]] == ["Fixture page"] and out["count"] == 1
+    assert len(server.recent_pages(since="2020-01-01")[0]["pages"]) == 2
+    with pytest.raises(ToolError, match="since must be an ISO date"):
+        server.recent_pages(since="yesterday")
 
 def test_page_image_parts(snap):
     beat(snap)
@@ -66,11 +94,11 @@ def test_page_image_parts(snap):
 
 def test_page_not_in_cache_and_unknown_page(snap):
     beat(snap)
-    other = server.list_pages()[0]["pages"]
-    other_id = next(p["id"] for p in other if p["title"] == "Other page")
+    other_id = next(p["id"] for p in pages_of(server.list_pages()[0]) if p["title"] == "Other page")
     assert "not in OneNote's cache" in server.get_page_image(other_id)[0]["message"]
-    assert server.get_page_image("00000000-0000-4000-8000-000000000000")[0].startswith("No page with ID")
-
+    assert "not in OneNote's cache" in server.get_page_overview(other_id)[0]["message"]
+    with pytest.raises(ToolError, match="No page with ID"):
+        server.get_page_image("00000000-0000-4000-8000-000000000000")
 
 def test_current_page_defaults_to_last_part(snap):
     beat(snap)
@@ -80,10 +108,49 @@ def test_current_page_defaults_to_last_part(snap):
 
 def test_part_out_of_range_is_an_error(snap):
     beat(snap)
-    out = server.get_page_image(PAGE_GUID, part=9)
-    assert len(out) == 1 and out[0]["error"] == "Part 9 does not exist: this page has 2 parts (1 to 2)."
-    assert "error" in server.get_page_image(PAGE_GUID, part=0)[0]
+    with pytest.raises(ToolError, match=r"^Part 9 does not exist: this page has 2 parts \(1 to 2\)\.$"):
+        server.get_page_image(PAGE_GUID, part=9)
+    with pytest.raises(ToolError, match="does not exist"):
+        server.get_page_image(PAGE_GUID, part=0)
 
+
+def test_errors_carry_the_copier_notice(snap):
+    with pytest.raises(ToolError) as e:
+        server.get_page_image(PAGE_GUID, part=9)
+    assert str(e.value).startswith("NOTICE FOR CLAUDE") and str(e.value).endswith("(1 to 2).")
+
+
+def test_several_parts_in_one_call(snap):
+    beat(snap)
+    out = server.get_page_image(PAGE_GUID, part=1, last_part=2)
+    meta, label1, img1, label2, img2 = out
+    assert meta["parts_shown"] == [1, 2] and label1 == "Part 1 of 2:" and label2 == "Part 2 of 2:"
+    assert isinstance(img1, Image) and isinstance(img2, Image) and set(meta["image_size"]) == {"1", "2"}
+    meta, _, _, _, _ = server.get_page_image(PAGE_GUID, part=1, last_part=7)  # stops at the last part
+    assert "Part 2 is the last part" in meta["note"]
+    with pytest.raises(ToolError, match="at least part"):
+        server.get_page_image(PAGE_GUID, part=2, last_part=1)
+    server.MAX_PARTS_PER_CALL = 1
+    try:
+        with pytest.raises(ToolError, match="At most 1 parts per call"):
+            server.get_page_image(PAGE_GUID, part=1, last_part=2)
+    finally:
+        server.MAX_PARTS_PER_CALL = 4
+
+
+def test_overview_shows_every_part(snap):
+    beat(snap)
+    from PIL import Image as PILImage
+    import io
+    meta, img = server.get_page_overview(PAGE_GUID)
+    sheet = PILImage.open(io.BytesIO(img.data)).convert("L")
+    assert list(sheet.size) == meta["image_size"] and max(sheet.size) <= 1568
+    assert meta["parts"] == 2 and set(meta["part_positions"]) == {"1", "2"}
+    # the 400-point stroke at y 40000 (475 zoom 1 px into part 2, x 39 to 196) shows in part 2
+    s = meta["scale"]
+    x, y = meta["part_positions"]["2"]
+    band = sheet.crop((x + round(39 * s), y + round(475 * s) - 3, x + round(196 * s), y + round(476 * s) + 3))
+    assert min(band.get_flattened_data()) < 200
 
 def test_stale_results_are_marked_inside(snap):
     meta, img = server.get_page_image(PAGE_GUID)[1:]
@@ -112,17 +179,17 @@ def test_zoom_sharpens_without_changing_parts(snap):
     import io
     w1, w2 = (PILImage.open(io.BytesIO(i.data)).size for i in (img1, img2))
     assert w2 == tuple(meta2["image_size"]) and abs(w2[0] - 1.5 * w1[0]) <= 2
-    assert server.get_page_image(PAGE_GUID, zoom=4)[0].startswith("zoom must be from 1 to 3")
+    with pytest.raises(ToolError, match="zoom must be from 1 to 3"):
+        server.get_page_image(PAGE_GUID, zoom=4)
     meta3, _ = server.current_page(zoom=2)
     assert meta3["part"] == meta3["parts"] == 2
-
 
 def test_region_matches_the_part_image(snap):
     beat(snap)
     from PIL import Image as PILImage, ImageChops
     import io
     meta, img = server.get_page_image(PAGE_GUID, part=1)
-    assert "get_page_region takes x, y as pixels of this part's image at zoom 1" in meta["region_coordinates"]
+    assert "get_page_region takes x, y as pixels of a part's image at zoom 1" in meta["region_coordinates"]
     full = PILImage.open(io.BytesIO(img.data)).convert("L")
     rmeta, rimg = server.get_page_region(PAGE_GUID, 1, 100, 100, 160, 140, zoom=1)
     region = PILImage.open(io.BytesIO(rimg.data)).convert("L")
@@ -140,7 +207,8 @@ def test_region_crosses_parts_and_is_checked(snap):
     meta, _ = server.get_page_region(PAGE_GUID, 1, 0, 1050, 200, 1150)  # runs into part 2
     assert meta["image_size"] == [400, 200]
     assert "trimmed" in server.get_page_region(PAGE_GUID, 1, -50, 0, 100, 100)[0]["note"]
-    assert "x2 > x1" in server.get_page_region(PAGE_GUID, 1, 100, 100, 50, 200)[0]
-    assert "outside the page" in server.get_page_region(PAGE_GUID, 1, 5000, 0, 5100, 100)[0]["error"]
-    assert "at most" in server.get_page_region(PAGE_GUID, 1, 0, 0, 850, 1100, zoom=4)[0]["error"]
-    assert server.get_page_region(PAGE_GUID, 1, 0, 0, 10, 10, zoom=5)[0].startswith("zoom must be from 1 to 4")
+    for args, message in [((1, 100, 100, 50, 200), "x2 > x1"), ((1, 5000, 0, 5100, 100), "outside the page"),
+                          ((1, 0, 0, 850, 1100, 3), "at most"), ((1, 0, 0, 10, 10, 5), "zoom must be from 1 to 3"),
+                          ((9, 0, 0, 10, 10), "Part 9 does not exist")]:
+        with pytest.raises(ToolError, match=message):
+            server.get_page_region(PAGE_GUID, *args)

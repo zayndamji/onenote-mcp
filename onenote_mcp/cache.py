@@ -18,6 +18,7 @@ Layout (worked out from the cache, see README "How it works"):
 
 from __future__ import annotations
 
+import re
 import struct
 import uuid
 from dataclasses import dataclass
@@ -40,6 +41,9 @@ OFFSET_VERT = 0x14001C15
 HALF_INCH = 1270  # 1/100 mm
 DEFAULT_WIDTH = 75.0  # 1/100 mm
 EPOCH_1980 = datetime(1980, 1, 1, tzinfo=timezone.utc)
+# A page's file stores the page GUID (from the search index) as a 16-byte value after its
+# length, u32 16. Reading those values maps every page to its file in one pass.
+GUID_VALUE = re.compile(rb"\x10\x00\x00\x00(?=(.{16}))", re.S)
 
 
 @dataclass
@@ -318,10 +322,19 @@ def read_page(path: Path) -> PageInk:
         if isinstance(t, bytes):
             title = t.decode("utf-16-le", "replace").rstrip("\x00")
             break
-    lmt = page.props.get(LAST_MODIFIED)
-    when = EPOCH_1980 + timedelta(seconds=lmt) if isinstance(lmt, int) else None
+    when = _when(page.props.get(LAST_MODIFIED))
     born = EPOCH_1980 + timedelta(seconds=min(created)) if created else None
     return PageInk(path.name, title, when, strokes, unresolved, misplaced, born)
+
+
+def _when(lmt) -> datetime | None:
+    return EPOCH_1980 + timedelta(seconds=lmt) if isinstance(lmt, int) and lmt else None
+
+
+def version_time(b: bytes) -> datetime | None:
+    """When the page was last changed: the newest page node's LastModifiedTime. A quick read of
+    record headers only, which gives the same time as read_page."""
+    return _when(max((o.props.get(LAST_MODIFIED, 0) for o in page_nodes(b, {})), default=0))
 
 
 class CacheDir:
@@ -332,8 +345,11 @@ class CacheDir:
         self.folder = folder
         self._sig: dict[str, tuple[int, int]] = {}
         self._has_page: dict[str, bool] = {}
+        self._values: dict[str, set[bytes]] = {}  # 16-byte values (GUIDs) in a page file
+        self._version: dict[str, datetime | None] = {}
         self._pages: dict[str, PageInk] = {}
-        self._guid_file: dict[str, str] = {}
+        self._gen = 0  # bumped whenever a file changes
+        self._missing: dict[str, int] = {}  # page GUID -> generation in which no file had it
 
     def _signature(self, f: Path) -> tuple[int, int]:
         st = f.stat()
@@ -343,10 +359,9 @@ class CacheDir:
         sig = self._signature(f)
         if self._sig.get(f.name) != sig:
             self._sig[f.name] = sig
-            self._has_page.pop(f.name, None)
-            self._pages.pop(f.name, None)
-            for g in [g for g, n in self._guid_file.items() if n == f.name]:
-                del self._guid_file[g]
+            for memo in (self._has_page, self._values, self._version, self._pages):
+                memo.pop(f.name, None)
+            self._gen += 1
             return False
         return True
 
@@ -358,23 +373,41 @@ class CacheDir:
         for f in self.files():
             self._fresh(f)
             if f.name not in self._has_page:
-                self._has_page[f.name] = has_page_node(f.read_bytes())
+                b = f.read_bytes()
+                self._has_page[f.name] = has_page_node(b)
+                if self._has_page[f.name]:
+                    self._values[f.name] = set(GUID_VALUE.findall(b))
+                    self._version[f.name] = version_time(b)
             if self._has_page[f.name]:
                 out.append(f)
         return out
 
+    def files_for_pages(self, page_guids: list[str]) -> dict[str, Path]:
+        """Each page's own cache file, for the pages that have one, in one pass."""
+        files = self.page_files()
+        out = {}
+        for g in page_guids:
+            needle = uuid.UUID(g).bytes_le
+            f = next((f for f in files if needle in self._values[f.name]), None)
+            if f:
+                out[g] = f
+        return out
+
     def file_for_page(self, page_guid: str) -> Path | None:
         """The page's own cache file: a page-node file that contains the page's GUID."""
-        if page_guid in self._guid_file:
-            f = self.folder / self._guid_file[page_guid]
-            if f.exists() and self._fresh(f):
-                return f
-        needle = uuid.UUID(page_guid).bytes_le
-        for f in self.page_files():
-            if needle in f.read_bytes():
-                self._guid_file[page_guid] = f.name
-                return f
-        return None
+        f = self.files_for_pages([page_guid]).get(page_guid)
+        if f or self._missing.get(page_guid) == self._gen:
+            return f
+        needle = uuid.UUID(page_guid).bytes_le  # in case the GUID is stored some other way
+        f = next((f for f in self.page_files() if needle in f.read_bytes()), None)
+        if f is None:
+            self._missing[page_guid] = self._gen
+        return f
+
+    def version_time(self, f: Path) -> datetime | None:
+        if not self._fresh(f) or f.name not in self._version:
+            self._version[f.name] = version_time(f.read_bytes())
+        return self._version[f.name]
 
     def page(self, f: Path) -> PageInk:
         self._fresh(f)
@@ -383,5 +416,10 @@ class CacheDir:
         return self._pages[f.name]
 
     def guids_in(self, f: Path, guids: list[str]) -> list[str]:
+        if self._fresh(f) and f.name in self._values:
+            values = self._values[f.name]
+            found = [g for g in guids if uuid.UUID(g).bytes_le in values]
+            if found:
+                return found
         b = f.read_bytes()
         return [g for g in guids if uuid.UUID(g).bytes_le in b]

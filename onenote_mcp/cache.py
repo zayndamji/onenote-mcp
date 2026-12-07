@@ -11,6 +11,9 @@ Layout (worked out from the cache, see README "How it works"):
   (seconds since 1980). Walking links from the newest one gives the current page.
 - Strokes: InkPath holds x, y and pressure runs (start value plus deltas, 1/100 mm).
   The stroke's first link is its stroke properties: InkColor (COLORREF), InkWidth (float32).
+- Position: a stroke's page position is its InkPath coordinates plus the OffsetFromParent
+  (float32, half-inches) of every object on the way down from the page. Most ink containers
+  have offset 0 and page coordinates; moved ink and ink stored in local coordinates do not.
 """
 
 from __future__ import annotations
@@ -31,6 +34,9 @@ INKWIDTH = 0x1400340D
 INKDIMENSIONS = 0x1C00340A
 LAST_MODIFIED = 0x14001D7A
 CACHED_TITLE = 0x1C001CF3
+OFFSET_HORIZ = 0x14001C14  # OffsetFromParentHoriz, float32 half-inches
+OFFSET_VERT = 0x14001C15
+HALF_INCH = 1270  # 1/100 mm
 DEFAULT_WIDTH = 75.0  # 1/100 mm
 EPOCH_1980 = datetime(1980, 1, 1, tzinfo=timezone.utc)
 
@@ -49,6 +55,7 @@ class PageInk:
     version_time: datetime | None
     strokes: list[Stroke]
     unresolved_links: int
+    misplaced_strokes: int = 0  # strokes whose every copy lies outside their container's ink box
 
 
 def _record_jcid(b: bytes, ob: Obj) -> int | None:
@@ -149,24 +156,78 @@ def _colorref(v: int) -> tuple[int, int, int]:
 
 
 MAX_COORD = 5_000_000  # 50 m in 1/100 mm; anything beyond is a damaged copy
+INK_BOX = (0x1400349E, 0x1400349F, 0x140034A0, 0x140034A1)  # ink container: x, y, width, height
+BOX_SLACK = 150  # 1/100 mm, plus the pen width, for points just outside the recorded box
+DAY = 86_400
 
 
-def _stroke(ob: Obj, index: dict[int, set[int]], parsed: dict[int, Obj]) -> Stroke | None:
+def _offset(ob: Obj) -> tuple[int, int]:
+    ox, oy = ob.props.get(OFFSET_HORIZ), ob.props.get(OFFSET_VERT)
+    if not isinstance(ox, int) or not isinstance(oy, int):
+        return 0, 0
+    fx, fy = _f32(ox), _f32(oy)
+    if not (abs(fx) < 4000 and abs(fy) < 4000):  # beyond 50 m, or NaN: not a real offset
+        return 0, 0
+    return round(fx * HALF_INCH), round(fy * HALF_INCH)
+
+
+def _box(ob: Obj) -> tuple[float, float, float, float] | None | bool:
+    """An ink container's recorded ink bounds, in the strokes' own coordinates.
+    None when the object has no box, False when the box is damaged."""
+    vals = [ob.props.get(k) for k in INK_BOX]
+    if not all(isinstance(v, int) for v in vals):
+        return None
+    x, y, w, h = (_f32(v) * HALF_INCH for v in vals)
+    if not all(abs(a) < MAX_COORD for a in (x, y, w, h)) or w < 0 or h < 0:  # also catches NaN
+        return False
+    if w < 1 and h < 1:  # not filled in yet (zero or near zero): nothing to check against
+        return None
+    return x, y, w, h
+
+
+def _newest_first(offs: set[int], parsed: dict[int, Obj], latest: int, claims: dict[int, int]) -> list[Obj]:
+    """An ID's copies, best first. The index keeps stale entries whose slot now holds another
+    object, so copies no other ID points at come first. Then newest by LastModifiedTime when it
+    is plausible. Moving ink does not change LastModifiedTime, so among equally new copies a moved
+    one (nonzero OffsetFromParent) beats one that was not moved. Then highest offset (heap slots
+    are reused, so offset alone is not age)."""
+    def key(off: int) -> tuple[bool, int, bool, int]:
+        ob = parsed[off]
+        t = ob.props.get(LAST_MODIFIED)
+        return (claims.get(off, 0) <= 1, t if isinstance(t, int) and 0 < t <= latest + DAY else -1,
+                _offset(ob) != (0, 0), off)
+    return [parsed[o] for o in sorted(offs, key=key, reverse=True)]
+
+
+def _stroke_props(ob: Obj, index: dict[int, set[int]], parsed: dict[int, Obj]) -> dict:
+    if not ob.oids or not index.get(ob.oids[0]):
+        return {}
+    copies = [parsed[o] for o in sorted(index[ob.oids[0]], reverse=True)]
+    return next((c.props for c in copies if INKDIMENSIONS in c.props or INKWIDTH in c.props), copies[0].props)
+
+
+def _stroke(ob: Obj, index: dict[int, set[int]], parsed: dict[int, Obj], box=None) -> Stroke | None:
+    """The stroke in its own coordinates, or None if this copy is damaged or lies outside box."""
     data = ob.props.get(INKPATH)
     if not isinstance(data, bytes):
         return None
     v = decode_ink_path(data)
-    sp = parsed[max(index[ob.oids[0]])].props if ob.oids and index.get(ob.oids[0]) else {}
+    sp = _stroke_props(ob, index, parsed)
     # one run per dimension (x, y, then pressure when present); 32 bytes per dimension entry
     dims = len(sp[INKDIMENSIONS]) // 32 if isinstance(sp.get(INKDIMENSIONS), bytes) else 3
     if dims < 2 or len(v) < dims or len(v) % dims:
         return None
     k = len(v) // dims
     points = list(zip(accumulate(v[:k]), accumulate(v[k:2 * k])))
-    if any(abs(x) > MAX_COORD or abs(y) > MAX_COORD for x, y in points):
+    width = (_f32(sp[INKWIDTH]) or DEFAULT_WIDTH) if isinstance(sp.get(INKWIDTH), int) else DEFAULT_WIDTH
+    if box:
+        x0, y0, w, h = box
+        s = BOX_SLACK + (width if 0 < width < 10_000 else DEFAULT_WIDTH)
+        if not all(x0 - s <= x <= x0 + w + s and y0 - s <= y <= y0 + h + s for x, y in points):
+            return None
+    elif any(abs(x) > MAX_COORD or abs(y) > MAX_COORD for x, y in points):
         return None
     color = _colorref(sp[INKCOLOR]) if isinstance(sp.get(INKCOLOR), int) else (0, 0, 0)
-    width = (_f32(sp[INKWIDTH]) or DEFAULT_WIDTH) if isinstance(sp.get(INKWIDTH), int) else DEFAULT_WIDTH
     return Stroke(points, color, width)
 
 
@@ -177,12 +238,19 @@ def read_page(path: Path) -> PageInk:
     if not pages:
         return PageInk(path.name, None, None, [], 0)
     page = max(pages, key=lambda o: (o.props.get(LAST_MODIFIED, 0), len(o.oids)))
+    latest = page.props.get(LAST_MODIFIED, 0)
+    claims: dict[int, int] = {}
+    for offs in index.values():
+        for o in offs:
+            claims[o] = claims.get(o, 0) + 1
     seen: set[int] = set()
-    stack = list(page.oids)
+    px, py = _offset(page)
+    # (ID, offset to page coordinates, ink box of the nearest ink container above)
+    stack = [(i, px, py, None) for i in page.oids]
     strokes: list[Stroke] = []
-    unresolved = 0
+    unresolved = misplaced = 0
     while stack:
-        i = stack.pop()
+        i, dx, dy, box = stack.pop()
         if i in seen:
             continue
         seen.add(i)
@@ -190,16 +258,28 @@ def read_page(path: Path) -> PageInk:
         if not offs:
             unresolved += 1
             continue
-        ob = parsed[max(offs)]
-        if isinstance(ob.props.get(INKPATH), bytes):
-            # A heap slot can hold a damaged or half-written copy: try this ID's copies newest first.
-            for off in sorted(offs, reverse=True):
-                stroke = _stroke(parsed[off], index, parsed)
+        if any(isinstance(parsed[o].props.get(INKPATH), bytes) for o in offs):
+            # Strokes have no timestamp. A slot can hold a damaged copy, or another stroke
+            # after the slot was reused: take the newest copy that lies inside the container's box.
+            for ob in (parsed[o] for o in sorted(offs, reverse=True)):
+                stroke = _stroke(ob, index, parsed, box)
                 if stroke:
+                    if dx or dy:
+                        stroke.points = [(x + dx, y + dy) for x, y in stroke.points]
                     strokes.append(stroke)
-                    ob = parsed[off]
                     break
-        stack.extend(ob.oids)
+            else:
+                misplaced += 1
+            continue
+        copies = _newest_first(offs, parsed, latest, claims)
+        ob = next((c for c in copies if _box(c) is not False), copies[0])
+        ox, oy = _offset(ob)
+        own = _box(ob)
+        if own is None and any(k in ob.props for k in INK_BOX):
+            child_box = None  # an ink container whose box is not filled in yet: check nothing
+        else:
+            child_box = box if own is None else (own or None)  # a damaged box checks nothing
+        stack.extend((c, dx + ox, dy + oy, child_box) for c in ob.oids)
     title = None
     for ob in parsed.values():
         t = ob.props.get(CACHED_TITLE)
@@ -208,7 +288,7 @@ def read_page(path: Path) -> PageInk:
             break
     lmt = page.props.get(LAST_MODIFIED)
     when = EPOCH_1980 + timedelta(seconds=lmt) if isinstance(lmt, int) else None
-    return PageInk(path.name, title, when, strokes, unresolved)
+    return PageInk(path.name, title, when, strokes, unresolved, misplaced)
 
 
 class CacheDir:

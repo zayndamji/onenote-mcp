@@ -8,7 +8,8 @@ import struct
 import uuid
 from pathlib import Path
 
-from onenote_mcp.cache import CACHED_TITLE, INKCOLOR, INKDIMENSIONS, INKPATH, INKWIDTH, JCID_PAGE, LAST_MODIFIED
+from onenote_mcp.cache import (CACHED_TITLE, HALF_INCH, INK_BOX, INKCOLOR, INKDIMENSIONS, INKPATH, INKWIDTH, JCID_PAGE,
+                                LAST_MODIFIED, OFFSET_HORIZ, OFFSET_VERT)
 from onenote_mcp.onestore import encode_ink_path
 
 ELEMENT_CHILDREN = 0x24001C20  # array of object IDs
@@ -64,6 +65,10 @@ class Heap:
             self.pairs.append((self.cid(n), v))
         return off
 
+    def alias(self, n: int, off: int, body_len: int) -> None:
+        """A stale index entry: ID n pointing at a slot that now holds another object."""
+        self.pairs.append((self.cid(n), (off // 8) << 15 | (((body_len + 7) & ~7) // 8) << 8 | 0x2C))
+
     def noise(self, data: bytes) -> None:
         self.b += data
 
@@ -85,10 +90,23 @@ def f32bits(x: float) -> int:
     return struct.unpack("<I", struct.pack("<f", x))[0]
 
 
+def ink_box(x: int, y: int, w: int, h: int) -> list[tuple[int, int]]:
+    """An ink container's recorded bounds, given in 1/100 mm and stored in half-inches."""
+    return [(k, f32bits(v / HALF_INCH)) for k, v in zip(INK_BOX, (x, y, w, h))]
+
+
+def offset(x: int, y: int) -> list[tuple[int, int]]:
+    return [(OFFSET_HORIZ, f32bits(x / HALF_INCH)), (OFFSET_VERT, f32bits(y / HALF_INCH))]
+
+
 def make_cache_file(path: Path) -> None:
     """One page with two saved versions. The old version has a stroke the new one erased.
     The new version adds a red stroke, a large stroke (record-offset index form), a stroke with
-    only x and y (2 dimensions), and a damaged newer copy of the red stroke that must be skipped."""
+    only x and y (2 dimensions), and a damaged newer copy of the red stroke that must be skipped.
+    It also has ink placed by container offsets: a moved container (with an older, unmoved copy
+    of the same age stored after it) whose stroke has a damaged copy outside the box, a container
+    in local coordinates, a container reached through a stale index entry, and a container whose
+    box is not filled in yet."""
     g = uuid.UUID(PAGE_GUID).bytes_le
     h = Heap(int.from_bytes(g[:3], "little"))
     h.noise(struct.pack("<II", h.prefix, 0xD1) + g)  # GUID table entry
@@ -101,17 +119,32 @@ def make_cache_file(path: Path) -> None:
     big = [(1000 + i * 10, 40000 + (i % 7) * 5) for i in range(400)]
     h.add(13, 0x20047, obj([h.cid(1)], [(INKPATH, stroke_path(big)), (STROKE_PROPS, None)]))
     h.add(14, 0x20047, obj([h.cid(3)], [(INKPATH, stroke_path([(7000, 7000), (7100, 7000)], pressure=False)), (STROKE_PROPS, None)]))
-    for d, s in ((20, 10), (21, 11), (22, 12), (23, 13), (24, 14)):
+    h.add(15, 0x20047, obj([h.cid(1)], [(INKPATH, stroke_path([(2000, 20000), (2100, 20100)])), (STROKE_PROPS, None)]))
+    h.add(16, 0x20047, obj([h.cid(1)], [(INKPATH, stroke_path([(75, 75), (175, 125)])), (STROKE_PROPS, None)]))
+    h.add(17, 0x20047, obj([h.cid(1)], [(INKPATH, stroke_path([(9000, 9000), (9100, 9050)])), (STROKE_PROPS, None)]))
+    h.add(18, 0x20047, obj([h.cid(1)], [(INKPATH, stroke_path([(11000, 11000), (11200, 11000)])), (STROKE_PROPS, None)]))
+    for d, s in ((20, 10), (21, 11), (22, 12), (23, 13), (24, 14), (25, 15), (26, 16), (27, 17), (28, 18)):
         h.add(d, 0x2003B, obj([h.cid(s)], [(INKSTROKES, 1)]))
     for c, d in ((30, 20), (31, 21), (32, 22), (33, 23), (34, 24)):
         h.add(c, 0x60014, obj([h.cid(d)], [(INKDATA, None), (LAST_MODIFIED, 1)]))
+    moved = [(INKDATA, None), (LAST_MODIFIED, 5)] + ink_box(2000, 20000, 100, 100)
+    h.add(35, 0x60014, obj([h.cid(25)], moved + offset(2540, 1270)))                            # moved 2.54 cm, 1.27 cm
+    h.add(36, 0x60014, obj([h.cid(26)], [(INKDATA, None), (LAST_MODIFIED, 6)] + ink_box(74, 74, 101, 51) + offset(12700, 25400)))
+    real37 = obj([h.cid(27)], [(INKDATA, None), (LAST_MODIFIED, 1)] + ink_box(9000, 9000, 100, 50))
+    h.add(37, 0x60014, real37)
+    h.add(38, 0x60014, obj([h.cid(28)], [(INKDATA, None), (LAST_MODIFIED, 1)] + ink_box(0, 0, 0, 0)))
     h.add(40, 0x6000C, obj([h.cid(30), h.cid(31)], [(ELEMENT_CHILDREN, 2), (LAST_MODIFIED, 1)]))           # old outline
-    h.add(41, 0x6000C, obj([h.cid(30), h.cid(32), h.cid(33), h.cid(34)], [(ELEMENT_CHILDREN, 4), (LAST_MODIFIED, 2)]))  # new outline
+    h.add(41, 0x6000C, obj([h.cid(30), h.cid(32), h.cid(33), h.cid(34), h.cid(35), h.cid(36), h.cid(37), h.cid(38)],
+                           [(ELEMENT_CHILDREN, 8), (LAST_MODIFIED, 2)]))  # new outline
     h.add(None, JCID_PAGE, obj([h.cid(40)], [(ELEMENT_CHILDREN, 1), (LAST_MODIFIED, 1000), (BLOB, b"p" * 1100)]))
     h.noise(bytes(range(256)) * 3)  # stale bytes between records
     h.add(None, JCID_PAGE, obj([h.cid(41)], [(ELEMENT_CHILDREN, 1), (LAST_MODIFIED, 2000), (BLOB, b"q" * 1100)]))
-    h.add(50, 0x60030, obj([], [(CACHED_TITLE, "Fixture page".encode("utf-16-le") + b"\x00\x00"), (LAST_MODIFIED, 3)]))
+    title = obj([], [(CACHED_TITLE, "Fixture page".encode("utf-16-le") + b"\x00\x00"), (LAST_MODIFIED, 3)])
+    title_off = h.add(50, 0x60030, title)
+    h.alias(37, title_off, len(title))  # stale entry: newer than the real container 37, but owned by 50
     h.add(12, 0x20047, obj([h.cid(2)], [(INKPATH, stroke_path([(3000, 90_000_000), (3500, 3600)])), (STROKE_PROPS, None)]))  # damaged copy
+    h.add(35, 0x60014, obj([h.cid(25)], moved + offset(0, 0)))  # the copy from before the move, stored later
+    h.add(15, 0x20047, obj([h.cid(1)], [(INKPATH, stroke_path([(2000, 2_000_000), (2100, 20100)])), (STROKE_PROPS, None)]))  # damaged, outside box
     path.write_bytes(h.finish())
 
 

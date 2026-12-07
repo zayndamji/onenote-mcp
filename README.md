@@ -73,7 +73,7 @@ Handwriting is not searched or turned into text. Ask the AI to look at the page 
 - It re-launches itself so macOS checks its own privacy permission, not the terminal's. Its source and destination are fixed in the code.
 - While running it writes `heartbeat.json` every 5 seconds. The server uses it to tell whether the copy is current.
 - The search index gives page titles, sections, notebooks and typed text. It updates when you switch pages.
-- The page cache holds each page's ink as OneNote file format objects. The server finds the newest saved version of a page, follows it to the strokes, and draws them with Pillow.
+- The page cache holds each page's ink as OneNote file format objects, with several saved copies of each. The server finds the newest saved version of a page, picks the current copy of each object, places each stroke by its container's offset, and draws them with Pillow.
 
 ## Project layout
 

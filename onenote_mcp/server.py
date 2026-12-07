@@ -115,8 +115,9 @@ def _image_result(ink, page_meta: dict, part: int) -> list:
             "strokes": len(ink.strokes),
             "note": "Only ink is drawn; typed text and pictures are not (see get_page_text). "
                     "Each part is a letter-size slice, top to bottom."}
-    if ink.unresolved_links:
-        meta["warning"] = f"{ink.unresolved_links} links in this page could not be resolved; some ink may be missing."
+    missing = ink.unresolved_links + ink.misplaced_strokes
+    if missing:
+        meta["warning"] = f"{missing} pieces of this page could not be read from the cache; some ink may be missing."
     return _with_notice(meta, Image(data=render_part(ink.strokes, part), format="png"))
 
 

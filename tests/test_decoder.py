@@ -31,7 +31,8 @@ def test_current_version_drops_erased_ink(tmp_path):
     make_cache_file(f)
     page = read_page(f)
     starts = sorted(s.points[0] for s in page.strokes)
-    assert starts == [(1000, 1000), (1000, 40000), (3000, 3000), (7000, 7000)]  # (5000, 9000) was erased
+    assert starts == [(1000, 1000), (1000, 40000), (3000, 3000), (4540, 21270), (7000, 7000), (9000, 9000),
+                      (11000, 11000), (12775, 25475)]  # (5000, 9000) was erased
     assert page.unresolved_links == 0
     assert page.title == "Fixture page"
     assert page.version_time == datetime(1980, 1, 1, 0, 33, 20, tzinfo=timezone.utc)
@@ -58,3 +59,24 @@ def test_cache_dir_finds_page_file(tmp_path):
     assert [f.name for f in cache.page_files()] == ["00000010.bin"]
     assert cache.file_for_page(PAGE_GUID).name == "00000010.bin"
     assert cache.file_for_page("12345678-0000-4000-8000-000000000000") is None
+
+
+def test_container_offsets_place_ink(tmp_path):
+    f = tmp_path / "00000010.bin"
+    make_cache_file(f)
+    by_start = {s.points[0]: s for s in read_page(f).strokes}
+    # moved container: page coordinates plus its offset; the unmoved copy of the same age loses
+    assert by_start[(4540, 21270)].points == [(4540, 21270), (4640, 21370)]
+    # local coordinates: the offset is the position on the page
+    assert by_start[(12775, 25475)].points == [(12775, 25475), (12875, 25525)]
+
+
+def test_copies_are_checked_against_their_container(tmp_path):
+    f = tmp_path / "00000010.bin"
+    make_cache_file(f)
+    page = read_page(f)
+    ys = [y for s in page.strokes for _, y in s.points]
+    assert max(ys) < 100_000  # the damaged copy of the moved stroke (20 m down) was skipped
+    assert (9000, 9000) in {s.points[0] for s in page.strokes}  # the stale index entry was not followed
+    assert (11000, 11000) in {s.points[0] for s in page.strokes}  # a box not filled in yet checks nothing
+    assert page.misplaced_strokes == 0 and page.unresolved_links == 0

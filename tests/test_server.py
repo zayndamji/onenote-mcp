@@ -58,7 +58,7 @@ def test_list_search_text(snap):
 def test_page_image_parts(snap):
     beat(snap)
     meta, img = server.get_page_image(PAGE_GUID)
-    assert isinstance(img, Image) and meta["parts"] == 2 and meta["strokes"] == 4
+    assert isinstance(img, Image) and meta["parts"] == 2 and meta["strokes"] == 8
     meta2, _ = server.get_page_image(PAGE_GUID, part=2)
     assert meta2["part"] == 2
 

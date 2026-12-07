@@ -111,6 +111,31 @@ def _draw_stroke(draw: ImageDraw.ImageDraw, pts: list[tuple[float, float]], colo
             draw.point((x, y), fill=color)
 
 
+def render_window(strokes: list[Stroke], left: int, top: int, width: int, height: int,
+                  px_per_inch: int = 100, header: Header | None = None) -> bytes:
+    """Any rectangle of the page as a PNG. left and top are pixels at px_per_inch from the page
+    origin that layout() uses, so a part is the window (0, (part - 1) * part_height)."""
+    scale, ox, oy, *_ = layout(strokes, px_per_inch, header=header)
+    k = SUPERSAMPLE
+    width, height = max(1, width), max(1, height)
+    img = Image.new("RGB", (width * k, height * k), "white")
+    draw = ImageDraw.Draw(img)
+    if header and top < (HEADER_BOTTOM - oy) * scale:
+        _draw_header(draw, header, scale * k, ox + left / scale, oy, top * k)
+    pad = 20 * k
+    for s in strokes:
+        pts = [(((x - ox) * scale - left) * k, ((y - oy) * scale - top) * k) for x, y in s.points]
+        if all(py < -pad or py > height * k + pad for _, py in pts) or all(px < -pad or px > width * k + pad for px, _ in pts):
+            continue
+        w = s.width * scale * k
+        widths = [max(1.0, w * 2 * p) for p in s.pressure] if s.pressure else [max(1.0, w)] * len(pts)
+        _draw_stroke(draw, pts, s.color, widths)
+    img = img.resize((width, height), Image.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, "PNG", optimize=True)
+    return buf.getvalue()
+
+
 def render_part(strokes: list[Stroke], part: int, px_per_inch: int = 100, part_height: int = 1100,
                 header: Header | None = None, margin: int = 40) -> bytes:
     scale, ox, oy, width, height, parts = layout(strokes, px_per_inch, part_height, margin, header=header)
@@ -118,19 +143,4 @@ def render_part(strokes: list[Stroke], part: int, px_per_inch: int = 100, part_h
         raise ValueError(f"part must be 1 to {parts}")
     top = (part - 1) * part_height
     h = max(1, min(part_height, height - top) if part == parts else part_height)
-    k = SUPERSAMPLE
-    img = Image.new("RGB", (width * k, h * k), "white")
-    draw = ImageDraw.Draw(img)
-    if header and top < (HEADER_BOTTOM - oy) * scale:
-        _draw_header(draw, header, scale * k, ox, oy, top * k)
-    for s in strokes:
-        pts = [((x - ox) * scale * k, ((y - oy) * scale - top) * k) for x, y in s.points]
-        if all(py < -20 * k or py > (h + 20) * k for _, py in pts):
-            continue
-        w = s.width * scale * k
-        widths = [max(1.0, w * 2 * p) for p in s.pressure] if s.pressure else [max(1.0, w)] * len(pts)
-        _draw_stroke(draw, pts, s.color, widths)
-    img = img.resize((width, h), Image.LANCZOS)
-    buf = io.BytesIO()
-    img.save(buf, "PNG", optimize=True)
-    return buf.getvalue()
+    return render_window(strokes, 0, top, width, h, px_per_inch, header)

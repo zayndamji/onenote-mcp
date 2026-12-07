@@ -55,6 +55,7 @@ It reads the files the OneNote for Mac app keeps on disk, read-only, and draws h
 | `search` | Pages whose title or typed text contains the query words |
 | `get_page_text` | A page's typed text, in page order |
 | `get_page_image` | A page's ink as a PNG, one letter-size part at a time; `zoom` (1 to 3) for sharper images |
+| `get_page_region` | A close-up of one rectangle of a part, given in pixels of the zoom 1 part image, with its own `zoom` (1 to 4) |
 | `current_page` | The page changed most recently, as a PNG; takes `zoom` too |
 
 Handwriting is not searched or turned into text. Ask the AI to look at the page image instead.

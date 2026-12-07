@@ -115,3 +115,32 @@ def test_zoom_sharpens_without_changing_parts(snap):
     assert server.get_page_image(PAGE_GUID, zoom=4)[0].startswith("zoom must be from 1 to 3")
     meta3, _ = server.current_page(zoom=2)
     assert meta3["part"] == meta3["parts"] == 2
+
+
+def test_region_matches_the_part_image(snap):
+    beat(snap)
+    from PIL import Image as PILImage, ImageChops
+    import io
+    meta, img = server.get_page_image(PAGE_GUID, part=1)
+    assert "get_page_region takes x, y as pixels of this part's image at zoom 1" in meta["region_coordinates"]
+    full = PILImage.open(io.BytesIO(img.data)).convert("L")
+    rmeta, rimg = server.get_page_region(PAGE_GUID, 1, 100, 100, 160, 140, zoom=1)
+    region = PILImage.open(io.BytesIO(rimg.data)).convert("L")
+    assert rmeta["image_size"] == [60, 40] and region.size == (60, 40)
+    # same pixels as the matching crop of the part image (antialiasing may differ by a little)
+    assert min(region.get_flattened_data()) < 250  # the red fixture stroke (thin: very light pressure) is here
+    diff = ImageChops.difference(region, full.crop((100, 100, 160, 140)))
+    assert max(diff.get_flattened_data()) < 40
+    zmeta, zimg = server.get_page_region(PAGE_GUID, 1, 100, 100, 160, 140, zoom=3)
+    assert PILImage.open(io.BytesIO(zimg.data)).size == (180, 120)
+
+
+def test_region_crosses_parts_and_is_checked(snap):
+    beat(snap)
+    meta, _ = server.get_page_region(PAGE_GUID, 1, 0, 1050, 200, 1150)  # runs into part 2
+    assert meta["image_size"] == [400, 200]
+    assert "trimmed" in server.get_page_region(PAGE_GUID, 1, -50, 0, 100, 100)[0]["note"]
+    assert "x2 > x1" in server.get_page_region(PAGE_GUID, 1, 100, 100, 50, 200)[0]
+    assert "outside the page" in server.get_page_region(PAGE_GUID, 1, 5000, 0, 5100, 100)[0]["error"]
+    assert "at most" in server.get_page_region(PAGE_GUID, 1, 0, 0, 850, 1100, zoom=4)[0]["error"]
+    assert server.get_page_region(PAGE_GUID, 1, 0, 0, 10, 10, zoom=5)[0].startswith("zoom must be from 1 to 4")

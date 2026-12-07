@@ -172,10 +172,15 @@ def recent_pages(limit: int = 10, since: str = "") -> list:
 
 @mcp.tool(structured_output=False)
 def search(query: str, limit: int = 10, handwriting: bool = True) -> list:
-    """Find pages by words in their titles, typed text and (with handwriting, the default)
-    OneNote's handwriting recognition. Ranked by how many query words a page contains, then by
-    where (title, then typed text, then handwriting). Handwriting recognition is often wrong,
-    especially for math: a match only suggests the page; read it with get_page_image."""
+    """Find pages by words in their titles, typed text and handwriting. Handwriting is matched
+    through OneNote's own handwriting recognition (handwriting=true, the default; false searches
+    titles and typed text only). Each result has found_in, the places its words matched
+    ("title", "typed", "handwriting"), and a snippet of the text around the first match; a
+    handwriting snippet starts "Handwriting, OneNote's best guesses:" and shows each word's
+    first guess. Ranked by how many query words a page contains, then by where they matched
+    (title, then typed text, then handwriting), then by recency. Matching is case-insensitive
+    substring per word. Handwriting recognition is often wrong, especially for math: a
+    handwriting match only suggests the page; read it with get_page_image."""
     hits = _index().search(query, limit, handwriting)
     edited = _edited([h.page for h in hits])
     return _with_notice({"query": query, "results": [
@@ -273,7 +278,9 @@ def _image_result(ink, page_meta: dict, part: int, zoom: float = 1.0, last_part:
 def get_page_image(page_id: str, part: int = 1, zoom: float = 1.0, last_part: int = 0) -> list:
     """The page's handwriting and drawings as PNGs, one letter-size part (8.5 x 11 in) per image.
     The result says how many parts the page has; request the others with part=2, 3, ...
-    last_part returns part through last_part in one call (at most 4 parts).
+    To get several parts in one call, set last_part: part=1, last_part=3 returns parts 1, 2 and
+    3 (at most 4 per call; a last_part past the end stops at the last part), each image after a
+    "Part k of N:" line. last_part=0 (default) returns only part.
     At zoom 1 (100 px per inch) a part is 1100 px tall and at least 850 px wide, wider when ink
     runs past the page's right edge. zoom (1 to 3) sharpens small writing: 1.4 is about the
     largest image Claude sees at full size, and each step up costs more image tokens; for small

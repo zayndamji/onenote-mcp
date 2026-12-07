@@ -1,0 +1,36 @@
+# macOS
+.DS_Store
+._*
+
+# Node
+node_modules/
+dist/
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Agent memory and instructions stay local to each checkout
+context/
+CLAUDE.md
+AGENTS.md
+
+# Each person's Claude Code settings
+.claude/settings.local.json
+
+# Local preview config for the Claude app
+.claude/launch.json
+
+# Exported or copied notes: personal content, never part of the repo
+exports/
+local/
+
+# Agent worktrees
+.claude/worktrees/

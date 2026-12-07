@@ -59,6 +59,10 @@ def main():
     env = {**os.environ, "COPIER_TEST_SOURCE": str(source), "COPIER_TEST_DEST": str(dest)}
     rel = Path("15.0/FullTextSearchIndex/test.db")
     writer = make_index(source / rel)
+    cache_rel = Path("15.0/cache/00000001.bin")
+    (source / cache_rel).parent.mkdir(parents=True)
+    (source / cache_rel).write_bytes(b"first version" * 100)
+    (source / cache_rel.parent / "header").write_bytes(b"h" * 72)
     assert (source / f"{rel}-wal").stat().st_size > 0, "fixture rows should still be in the WAL"
     copy = dest / rel
 
@@ -70,6 +74,9 @@ def main():
     assert rows(copy, "PRAGMA journal_mode") == [("delete",)]
     assert not (dest / f"{rel}-wal").exists() and not (dest / f"{rel}.partial").exists()
     assert (dest / "manifest.json").exists()
+    assert (dest / cache_rel).read_bytes() == b"first version" * 100
+    assert (dest / cache_rel.parent / "header").exists()
+    assert not (dest / "heartbeat.json").exists(), "--once writes no heartbeat"
 
     # Loop: copies at start, picks up a change, then stops cleanly on Ctrl+C sent to the parent.
     copy.unlink()
@@ -79,6 +86,11 @@ def main():
         assert wait_for(copy.exists), "first copy not made"
         writer.execute("INSERT INTO PageElements VALUES (3, 'second line')")
         assert wait_for(lambda: len(rows(copy, "SELECT Text FROM PageElements")) == 2), "change not copied"
+        assert wait_for(lambda: (dest / "heartbeat.json").exists()), "no heartbeat while running"
+        (source / cache_rel).write_bytes(b"second version" * 100)
+        assert wait_for(lambda: (dest / cache_rel).read_bytes() == b"second version" * 100), "cache change not copied"
+        (source / cache_rel.parent / "header").unlink()
+        assert wait_for(lambda: not (dest / cache_rel.parent / "header").exists()), "deleted cache file kept"
         proc.send_signal(signal.SIGINT)
         stdout, stderr = proc.communicate(timeout=10)
     finally:
@@ -86,6 +98,7 @@ def main():
             proc.kill()
     assert proc.returncode == 0, (proc.returncode, stderr)
     assert "stopped" in stdout, stdout
+    assert not (dest / "heartbeat.json").exists(), "heartbeat left behind after stopping"
     assert stdout.count("copied 1 database") >= 2, stdout
 
     # Missing source folder: clear message, exit 1.

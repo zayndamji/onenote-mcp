@@ -183,6 +183,94 @@ func findDatabases() -> [String] {
     return found
 }
 
+// MARK: - Working cache (15.0/cache): plain file copies of changed files
+
+// Relative paths like "15.0/cache/000000C0.bin", for every regular file in each cache folder.
+func findCacheFiles() -> [String] {
+    let fm = FileManager.default
+    guard let children = try? fm.contentsOfDirectory(atPath: sourceRoot) else { return [] }
+    var found: [String] = []
+    for child in children.sorted() {
+        let rel = child + "/cache"
+        guard let files = try? fm.contentsOfDirectory(atPath: sourceRoot + "/" + rel) else { continue }
+        for file in files.sorted() where !file.hasPrefix(".") {
+            if isRegularFileInsideSource(sourceRoot + "/" + rel + "/" + file) {
+                found.append(rel + "/" + file)
+            }
+        }
+    }
+    return found
+}
+
+func fileStamp(_ path: String) -> String? {
+    var st = stat()
+    guard stat(path, &st) == 0 else { return nil }
+    return "\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec):\(st.st_size)"
+}
+
+struct CacheCopy {
+    var copied = 0
+    var bytes: Int64 = 0
+    var failed = 0
+}
+
+// Copies cache files whose size or modification time changed since `done`, and removes copies
+// of files OneNote deleted. OneNote rewrites these files in place, so a copy is kept only if the
+// file did not change while it was being read; otherwise it is retried.
+func syncCache(_ files: [String], done: inout [String: String]) -> CacheCopy {
+    var result = CacheCopy()
+    let fm = FileManager.default
+    for rel in files {
+        let src = sourceRoot + "/" + rel
+        guard let before = fileStamp(src), done[rel] != before else { continue }
+        var ok = false
+        var stamp = before
+        for _ in 0..<3 {
+            guard let data = fm.contents(atPath: src), let after = fileStamp(src) else { break }
+            if after == stamp {
+                let dst = destRoot + "/" + rel
+                do {
+                    try fm.createDirectory(atPath: (dst as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+                    try data.write(to: URL(fileURLWithPath: dst), options: .atomic)
+                    ok = true
+                    result.bytes += Int64(data.count)
+                } catch {
+                    fputs("\(timestamp()) error: can't write the copy of \(rel): \(error.localizedDescription)\n", stderr)
+                }
+                break
+            }
+            stamp = after
+            usleep(100_000)
+        }
+        if ok {
+            done[rel] = stamp
+            result.copied += 1
+        } else {
+            result.failed += 1
+        }
+    }
+    let present = Set(files)
+    for rel in done.keys where !present.contains(rel) {
+        try? fm.removeItem(atPath: destRoot + "/" + rel)
+        done.removeValue(forKey: rel)
+    }
+    return result
+}
+
+// MARK: - Heartbeat, so the MCP server knows the copier is running
+
+func writeHeartbeat(maxPerMinute: Int) {
+    let beat: [String: Any] = ["pid": Int(getpid()), "time": iso.string(from: Date()), "maxPerMinute": maxPerMinute]
+    if let data = try? JSONSerialization.data(withJSONObject: beat, options: [.sortedKeys]) {
+        try? FileManager.default.createDirectory(atPath: destRoot, withIntermediateDirectories: true)
+        try? data.write(to: URL(fileURLWithPath: destRoot + "/heartbeat.json"), options: .atomic)
+    }
+}
+
+func removeHeartbeat() {
+    unlink(destRoot + "/heartbeat.json")
+}
+
 // Changes when any database, or its WAL or rollback journal, changes.
 func signature(of databases: [String]) -> String {
     var parts: [String] = []
@@ -370,13 +458,27 @@ func run() -> Int32 {
         return 1
     }
 
+    var cacheDone: [String: String] = [:]
+    func reportCache(_ r: CacheCopy) {
+        if r.copied > 0 {
+            let size = ByteCountFormatter.string(fromByteCount: r.bytes, countStyle: .file)
+            print("\(timestamp()) copied \(r.copied) cache file\(r.copied == 1 ? "" : "s"), \(size)")
+        }
+        if r.failed > 0 {
+            fputs("\(timestamp()) \(r.failed) cache file\(r.failed == 1 ? "" : "s") kept changing while being copied; will retry\n", stderr)
+        }
+    }
+
     if opts.once {
         let databases = findDatabases()
         if databases.isEmpty {
             fputs("No FullTextSearchIndex databases found in OneNote's folder.\n", stderr)
             return 1
         }
-        return copyAll(databases) ? 0 : 1
+        let ok = copyAll(databases)
+        let r = syncCache(findCacheFiles(), done: &cacheDone)
+        reportCache(r)
+        return ok && r.failed == 0 ? 0 : 1
     }
 
     let interval = 60.0 / Double(opts.maxPerMinute)
@@ -387,25 +489,35 @@ func run() -> Int32 {
 
     var lastSignature = ""
     var lastCopy = Date.distantPast
+    var lastBeat = Date.distantPast
     var warnedEmpty = false
     while stopRequested == 0 {
+        if Date().timeIntervalSince(lastBeat) >= 5 {
+            writeHeartbeat(maxPerMinute: opts.maxPerMinute)
+            lastBeat = Date()
+        }
         let databases = findDatabases()
-        if databases.isEmpty {
+        let cacheFiles = findCacheFiles()
+        if databases.isEmpty && cacheFiles.isEmpty {
             if !warnedEmpty {
-                print("\(timestamp()) no FullTextSearchIndex databases yet, waiting")
+                print("\(timestamp()) no search index or cache files yet, waiting")
                 warnedEmpty = true
             }
         } else {
             warnedEmpty = false
             let sig = signature(of: databases)
-            if sig != lastSignature && Date().timeIntervalSince(lastCopy) >= interval {
+            let cacheChanged = cacheFiles.contains { cacheDone[$0] != fileStamp(sourceRoot + "/" + $0) }
+                || cacheDone.count != cacheFiles.count
+            if (sig != lastSignature || cacheChanged) && Date().timeIntervalSince(lastCopy) >= interval {
                 lastCopy = Date()
-                if copyAll(databases) { lastSignature = sig }
+                if sig != lastSignature && copyAll(databases) { lastSignature = sig }
+                if cacheChanged { reportCache(syncCache(cacheFiles, done: &cacheDone)) }
             }
         }
         // Check for changes about once a second, and for Ctrl+C more often.
         for _ in 0..<4 where stopRequested == 0 { usleep(250_000) }
     }
+    removeHeartbeat()
     print("\(timestamp()) stopped")
     return 0
 }

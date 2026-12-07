@@ -80,3 +80,9 @@ def test_copies_are_checked_against_their_container(tmp_path):
     assert (9000, 9000) in {s.points[0] for s in page.strokes}  # the stale index entry was not followed
     assert (11000, 11000) in {s.points[0] for s in page.strokes}  # a box not filled in yet checks nothing
     assert page.misplaced_strokes == 0 and page.unresolved_links == 0
+
+
+def test_page_date_is_the_earliest_creation_time(tmp_path):
+    f = tmp_path / "00000010.bin"
+    make_cache_file(f)
+    assert read_page(f).created == datetime(1980, 1, 1, 0, 6, 40, tzinfo=timezone.utc)  # 400 s

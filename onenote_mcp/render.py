@@ -1,37 +1,108 @@
 """Draws a page's strokes as PNG parts, each a letter-size slice of the page (8.5 x 11 in at
-100 px per inch by default), so a long scrolling page comes back in pieces Claude can read."""
+100 px per inch by default), so a long scrolling page comes back in pieces Claude can read.
+Part 1 also shows the page title and date the way OneNote lays them out."""
 
 from __future__ import annotations
 
 import io
 import math
+from dataclasses import dataclass
+from datetime import datetime
+from functools import lru_cache
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from .cache import Stroke
 
 UNITS_PER_INCH = 2540  # strokes are in 1/100 mm
+POINT = UNITS_PER_INCH / 72
+
+# OneNote's title area, measured from its PDF exports (page units, 1/100 mm)
+HEADER_X = 1320
+TITLE_BASELINE, TITLE_PT = 1204, 20
+DATE_BASELINE, DATE_PT, TIME_GAP = 1800, 10, 860
+DATE_GREY = (118, 118, 118)
+HEADER_BOTTOM = 1900
+
+ONENOTE_FONTS = "/Applications/Microsoft OneNote.app/Contents/Resources/DFonts/"
+FONTS = {"light": [ONENOTE_FONTS + "calibril.ttf", "/System/Library/Fonts/HelveticaNeue.ttc"],
+         "regular": [ONENOTE_FONTS + "Calibri.ttf", "/System/Library/Fonts/Helvetica.ttc"]}
 
 
-def layout(strokes: list[Stroke], px_per_inch: int = 100, part_height: int = 1100, margin: int = 40):
+@dataclass
+class Header:
+    title: str | None
+    created: datetime | None  # shown in this Mac's time zone, as OneNote does
+
+
+@lru_cache(maxsize=16)
+def _font(kind: str, px: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for path in FONTS[kind]:
+        try:
+            return ImageFont.truetype(path, px)
+        except OSError:
+            continue
+    return ImageFont.load_default(px)
+
+
+def _date_text(d: datetime) -> tuple[str, str]:
+    d = d.astimezone()
+    return f"{d:%A}, {d:%B} {d.day}, {d.year}", f"{d.hour % 12 or 12}:{d:%M} {d:%p}"
+
+
+def _header_right(header: Header | None) -> int:
+    """The header's right edge in page units, so the image is wide enough for it."""
+    if not header:
+        return 0
+    right = HEADER_X
+    if header.title:
+        right += _font("light", 1000).getlength(header.title) / 1000 * TITLE_PT * POINT
+    if header.created:
+        date, time = _date_text(header.created)
+        f = _font("regular", 1000)
+        right = max(right, HEADER_X + (f.getlength(date) / 1000 * DATE_PT + f.getlength(time) / 1000 * DATE_PT) * POINT + TIME_GAP)
+    return int(right)
+
+
+def layout(strokes: list[Stroke], px_per_inch: int = 100, part_height: int = 1100, margin: int = 40,
+           header: Header | None = None):
     """(scale, origin x, origin y, width, total height, part count)."""
     scale = px_per_inch / UNITS_PER_INCH
     xs = [x for s in strokes for x, _ in s.points] or [0]
     ys = [y for s in strokes for _, y in s.points] or [0]
+    if header and (header.title or header.created):
+        xs.append(_header_right(header))
+        ys.append(HEADER_BOTTOM)
     ox, oy = min(0, min(xs)), min(0, min(ys))
     width = max(int((max(xs) - ox) * scale) + margin, int(8.5 * px_per_inch))
     height = int((max(ys) - oy) * scale) + margin
     return scale, ox, oy, width, height, max(1, math.ceil(height / part_height))
 
 
-def render_part(strokes: list[Stroke], part: int, px_per_inch: int = 100, part_height: int = 1100) -> bytes:
-    scale, ox, oy, width, height, parts = layout(strokes, px_per_inch, part_height)
+def _draw_header(draw: ImageDraw.ImageDraw, header: Header, scale: float, ox: float, oy: float, top: int) -> None:
+    px = lambda x, y: ((x - ox) * scale, (y - oy) * scale - top)
+    if header.title:
+        draw.text(px(HEADER_X, TITLE_BASELINE), header.title, fill=(0, 0, 0),
+                  font=_font("light", max(1, round(TITLE_PT * POINT * scale))), anchor="ls")
+    if header.created:
+        date, time = _date_text(header.created)
+        f = _font("regular", max(1, round(DATE_PT * POINT * scale)))
+        draw.text(px(HEADER_X, DATE_BASELINE), date, fill=DATE_GREY, font=f, anchor="ls")
+        x_time = HEADER_X + f.getlength(date) / scale + TIME_GAP
+        draw.text(px(x_time, DATE_BASELINE), time, fill=DATE_GREY, font=f, anchor="ls")
+
+
+def render_part(strokes: list[Stroke], part: int, px_per_inch: int = 100, part_height: int = 1100,
+                header: Header | None = None) -> bytes:
+    scale, ox, oy, width, height, parts = layout(strokes, px_per_inch, part_height, header=header)
     if not 1 <= part <= parts:
         raise ValueError(f"part must be 1 to {parts}")
     top = (part - 1) * part_height
     h = min(part_height, height - top) if part == parts else part_height
     img = Image.new("RGB", (width, max(h, 1)), "white")
     draw = ImageDraw.Draw(img)
+    if header and top < (HEADER_BOTTOM - oy) * scale:
+        _draw_header(draw, header, scale, ox, oy, top)
     for s in strokes:
         pts = [((x - ox) * scale, (y - oy) * scale - top) for x, y in s.points]
         if all(py < -20 or py > h + 20 for _, py in pts):

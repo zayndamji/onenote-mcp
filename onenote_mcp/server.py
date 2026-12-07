@@ -8,7 +8,7 @@ from pathlib import Path
 from mcp.server.mcpserver import Image, MCPServer
 
 from .cache import CacheDir
-from .render import layout, render_part
+from .render import Header, layout, render_part
 from .searchindex import SearchIndex
 from .snapshot import copier_notice, copier_state, snapshot_dir, stale_warning, version_dir
 
@@ -113,19 +113,23 @@ def get_page_text(page_id: str) -> list:
 def _image_result(ink, page_meta: dict, part: int) -> list:
     if not ink.strokes:
         return _with_notice({**page_meta, "message": "This page has no ink in the cache. Try get_page_text."})
-    *_, parts = layout(ink.strokes)
+    header = Header(page_meta.get("title") or ink.title, ink.created)
+    *_, parts = layout(ink.strokes, header=header)
     if not 1 <= part <= parts:
         return _with_notice({**page_meta, "parts": parts,
                              "error": f"Part {part} does not exist: this page has {parts} part{'s' if parts != 1 else ''} "
                                       f"(1 to {parts})."})
     meta = {**page_meta, "part": part, "parts": parts, "version_time": _iso(ink.version_time),
             "strokes": len(ink.strokes),
-            "note": "Only ink is drawn; typed text and pictures are not (see get_page_text). "
+            "note": "Ink plus the page title and date are drawn; other typed text and pictures are not "
+                    "(see get_page_text). "
                     "Each part is a letter-size slice, top to bottom."}
     missing = ink.unresolved_links + ink.misplaced_strokes
     if missing:
         meta["warning"] = f"{missing} pieces of this page could not be read from the cache; some ink may be missing."
-    return _with_notice(meta, Image(data=render_part(ink.strokes, part), format="png"))
+    if ink.created:
+        meta["created"] = _iso(ink.created.astimezone())
+    return _with_notice(meta, Image(data=render_part(ink.strokes, part, header=header), format="png"))
 
 
 @mcp.tool(structured_output=False)
@@ -157,7 +161,7 @@ def current_page(part: int = 0) -> list:
     page = next((p for p in pages if p.id in ids), None)
     meta = _page_info(page) if page else {"id": None, "title": ink.title, "note": "Not in the search index yet."}
     if part == 0 and ink.strokes:
-        part = layout(ink.strokes)[-1]
+        part = layout(ink.strokes, header=Header(meta.get("title") or ink.title, ink.created))[-1]
     return _image_result(ink, meta, part or 1)
 
 

@@ -8,7 +8,7 @@ import struct
 import uuid
 from pathlib import Path
 
-from onenote_mcp.cache import (CACHED_TITLE, HALF_INCH, INK_BOX, INKCOLOR, INKDIMENSIONS, INKPATH, INKWIDTH, JCID_PAGE,
+from onenote_mcp.cache import (CACHED_TITLE, CREATED, HALF_INCH, INK_BOX, INKCOLOR, INKDIMENSIONS, INKPATH, INKWIDTH, JCID_PAGE,
                                 LAST_MODIFIED, OFFSET_HORIZ, OFFSET_VERT)
 from onenote_mcp.onestore import encode_ink_path
 
@@ -126,8 +126,9 @@ def make_cache_file(path: Path) -> None:
     for d, s in ((20, 10), (21, 11), (22, 12), (23, 13), (24, 14), (25, 15), (26, 16), (27, 17), (28, 18)):
         h.add(d, 0x2003B, obj([h.cid(s)], [(INKSTROKES, 1)]))
     for c, d in ((30, 20), (31, 21), (32, 22), (33, 23), (34, 24)):
-        h.add(c, 0x60014, obj([h.cid(d)], [(INKDATA, None), (LAST_MODIFIED, 1)]))
-    moved = [(INKDATA, None), (LAST_MODIFIED, 5)] + ink_box(2000, 20000, 100, 100)
+        created = [(CREATED, 10**9)] if c == 30 else []  # implausible (after the newest version): ignored
+        h.add(c, 0x60014, obj([h.cid(d)], [(INKDATA, None), (LAST_MODIFIED, 1)] + created))
+    moved = [(INKDATA, None), (LAST_MODIFIED, 5), (CREATED, 400)] + ink_box(2000, 20000, 100, 100)  # earliest: the page date
     h.add(35, 0x60014, obj([h.cid(25)], moved + offset(2540, 1270)))                            # moved 2.54 cm, 1.27 cm
     h.add(36, 0x60014, obj([h.cid(26)], [(INKDATA, None), (LAST_MODIFIED, 6)] + ink_box(74, 74, 101, 51) + offset(12700, 25400)))
     real37 = obj([h.cid(27)], [(INKDATA, None), (LAST_MODIFIED, 1)] + ink_box(9000, 9000, 100, 50))
@@ -135,7 +136,7 @@ def make_cache_file(path: Path) -> None:
     h.add(38, 0x60014, obj([h.cid(28)], [(INKDATA, None), (LAST_MODIFIED, 1)] + ink_box(0, 0, 0, 0)))
     h.add(40, 0x6000C, obj([h.cid(30), h.cid(31)], [(ELEMENT_CHILDREN, 2), (LAST_MODIFIED, 1)]))           # old outline
     h.add(41, 0x6000C, obj([h.cid(30), h.cid(32), h.cid(33), h.cid(34), h.cid(35), h.cid(36), h.cid(37), h.cid(38)],
-                           [(ELEMENT_CHILDREN, 8), (LAST_MODIFIED, 2)]))  # new outline
+                           [(ELEMENT_CHILDREN, 8), (LAST_MODIFIED, 2), (CREATED, 500)]))  # new outline
     h.add(None, JCID_PAGE, obj([h.cid(40)], [(ELEMENT_CHILDREN, 1), (LAST_MODIFIED, 1000), (BLOB, b"p" * 1100)]))
     h.noise(bytes(range(256)) * 3)  # stale bytes between records
     h.add(None, JCID_PAGE, obj([h.cid(41)], [(ELEMENT_CHILDREN, 1), (LAST_MODIFIED, 2000), (BLOB, b"q" * 1100)]))

@@ -34,6 +34,7 @@ INKWIDTH = 0x1400340D
 INKDIMENSIONS = 0x1C00340A
 LAST_MODIFIED = 0x14001D7A
 CACHED_TITLE = 0x1C001CF3
+CREATED = 0x14001D09  # CreationTimeStamp, seconds since 1980: the earliest on a page is its date
 OFFSET_HORIZ = 0x14001C14  # OffsetFromParentHoriz, float32 half-inches
 OFFSET_VERT = 0x14001C15
 HALF_INCH = 1270  # 1/100 mm
@@ -56,6 +57,7 @@ class PageInk:
     strokes: list[Stroke]
     unresolved_links: int
     misplaced_strokes: int = 0  # strokes whose every copy lies outside their container's ink box
+    created: datetime | None = None  # the page date OneNote shows under the title
 
 
 def _record_jcid(b: bytes, ob: Obj) -> int | None:
@@ -249,6 +251,7 @@ def read_page(path: Path) -> PageInk:
     stack = [(i, px, py, None) for i in page.oids]
     strokes: list[Stroke] = []
     unresolved = misplaced = 0
+    created: list[int] = []
     while stack:
         i, dx, dy, box = stack.pop()
         if i in seen:
@@ -273,6 +276,9 @@ def read_page(path: Path) -> PageInk:
             continue
         copies = _newest_first(offs, parsed, latest, claims)
         ob = next((c for c in copies if _box(c) is not False), copies[0])
+        c_ = ob.props.get(CREATED)
+        if isinstance(c_, int) and 0 < c_ <= latest + DAY:
+            created.append(c_)
         ox, oy = _offset(ob)
         own = _box(ob)
         if own is None and any(k in ob.props for k in INK_BOX):
@@ -288,7 +294,8 @@ def read_page(path: Path) -> PageInk:
             break
     lmt = page.props.get(LAST_MODIFIED)
     when = EPOCH_1980 + timedelta(seconds=lmt) if isinstance(lmt, int) else None
-    return PageInk(path.name, title, when, strokes, unresolved, misplaced)
+    born = EPOCH_1980 + timedelta(seconds=min(created)) if created else None
+    return PageInk(path.name, title, when, strokes, unresolved, misplaced, born)
 
 
 class CacheDir:

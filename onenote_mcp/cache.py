@@ -285,10 +285,12 @@ def read_page(path: Path) -> PageInk:
         if not offs:
             unresolved += 1
             continue
-        if any(isinstance(parsed[o].props.get(INKPATH), bytes) for o in offs):
+        copies = _newest_first(offs, parsed, latest, claims)
+        # What an ID is comes from its best copy: a stale entry can point at some other stroke.
+        if isinstance(copies[0].props.get(INKPATH), bytes):
             # Strokes have no timestamp. A slot can hold a damaged copy, or another stroke
-            # after the slot was reused: take the newest copy that lies inside the container's box.
-            for ob in (parsed[o] for o in sorted(offs, reverse=True)):
+            # after the slot was reused: take the best copy that lies inside the container's box.
+            for ob in (c for c in copies if isinstance(c.props.get(INKPATH), bytes)):
                 stroke = _stroke(ob, index, parsed, box)
                 if stroke:
                     if dx or dy:
@@ -298,7 +300,7 @@ def read_page(path: Path) -> PageInk:
             else:
                 misplaced += 1
             continue
-        copies = _newest_first(offs, parsed, latest, claims)
+        copies = [c for c in copies if not isinstance(c.props.get(INKPATH), bytes)]
         ob = next((c for c in copies if _box(c) is not False), copies[0])
         c_ = ob.props.get(CREATED)
         if isinstance(c_, int) and 0 < c_ <= latest + DAY:

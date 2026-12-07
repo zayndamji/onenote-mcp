@@ -113,7 +113,8 @@ def make_cache_file(path: Path) -> None:
     h.add(1, 0x120048, obj([], [(INKWIDTH, f32bits(75.0)), (BLOB, b"x" * 8)]))                      # black pen
     h.add(2, 0x120048, obj([], [(INKCOLOR, 0x2512E7), (INKWIDTH, f32bits(50.0))]))                    # red pen
     h.add(3, 0x120048, obj([], [(INKDIMENSIONS, b"d" * 64), (INKWIDTH, f32bits(75.0))]))               # x and y only
-    h.add(10, 0x20047, obj([h.cid(1)], [(INKPATH, stroke_path([(1000, 1000), (2000, 1200)])), (STROKE_PROPS, None)]))
+    s10 = obj([h.cid(1)], [(INKPATH, stroke_path([(1000, 1000), (2000, 1200)])), (STROKE_PROPS, None)])
+    off10 = h.add(10, 0x20047, s10)
     h.add(11, 0x20047, obj([h.cid(1)], [(INKPATH, stroke_path([(5000, 9000), (5100, 9100)])), (STROKE_PROPS, None)]))  # erased
     h.add(12, 0x20047, obj([h.cid(2)], [(INKPATH, stroke_path([(3000, 3000), (3500, 3600)])), (STROKE_PROPS, None)]))
     big = [(1000 + i * 10, 40000 + (i % 7) * 5) for i in range(400)]
@@ -123,7 +124,8 @@ def make_cache_file(path: Path) -> None:
     h.add(16, 0x20047, obj([h.cid(1)], [(INKPATH, stroke_path([(75, 75), (175, 125)])), (STROKE_PROPS, None)]))
     h.add(17, 0x20047, obj([h.cid(1)], [(INKPATH, stroke_path([(9000, 9000), (9100, 9050)])), (STROKE_PROPS, None)]))
     h.add(18, 0x20047, obj([h.cid(1)], [(INKPATH, stroke_path([(11000, 11000), (11200, 11000)])), (STROKE_PROPS, None)]))
-    for d, s in ((20, 10), (21, 11), (22, 12), (23, 13), (24, 14), (25, 15), (26, 16), (27, 17), (28, 18)):
+    h.add(19, 0x20047, obj([h.cid(1)], [(INKPATH, stroke_path([(13000, 13000), (13100, 13200)])), (STROKE_PROPS, None)]))
+    for d, s in ((20, 10), (21, 11), (22, 12), (23, 13), (24, 14), (25, 15), (26, 16), (27, 17), (28, 18), (29, 19)):
         h.add(d, 0x2003B, obj([h.cid(s)], [(INKSTROKES, 1)]))
     for c, d in ((30, 20), (31, 21), (32, 22), (33, 23), (34, 24)):
         created = [(CREATED, 10**9)] if c == 30 else []  # implausible (after the newest version): ignored
@@ -134,9 +136,11 @@ def make_cache_file(path: Path) -> None:
     real37 = obj([h.cid(27)], [(INKDATA, None), (LAST_MODIFIED, 1)] + ink_box(9000, 9000, 100, 50))
     h.add(37, 0x60014, real37)
     h.add(38, 0x60014, obj([h.cid(28)], [(INKDATA, None), (LAST_MODIFIED, 1)] + ink_box(0, 0, 0, 0)))
+    h.add(39, 0x60014, obj([h.cid(29)], [(INKDATA, None), (LAST_MODIFIED, 1)] + ink_box(13000, 13000, 100, 200)))
+    h.alias(39, off10, len(s10))  # stale entry: container 39 also points at stroke 10's slot
     h.add(40, 0x6000C, obj([h.cid(30), h.cid(31)], [(ELEMENT_CHILDREN, 2), (LAST_MODIFIED, 1)]))           # old outline
-    h.add(41, 0x6000C, obj([h.cid(30), h.cid(32), h.cid(33), h.cid(34), h.cid(35), h.cid(36), h.cid(37), h.cid(38)],
-                           [(ELEMENT_CHILDREN, 8), (LAST_MODIFIED, 2), (CREATED, 500)]))  # new outline
+    h.add(41, 0x6000C, obj([h.cid(30), h.cid(32), h.cid(33), h.cid(34), h.cid(35), h.cid(36), h.cid(37), h.cid(38), h.cid(39)],
+                           [(ELEMENT_CHILDREN, 9), (LAST_MODIFIED, 2), (CREATED, 500)]))  # new outline
     h.add(None, JCID_PAGE, obj([h.cid(40)], [(ELEMENT_CHILDREN, 1), (LAST_MODIFIED, 1000), (BLOB, b"p" * 1100)]))
     h.noise(bytes(range(256)) * 3)  # stale bytes between records
     h.add(None, JCID_PAGE, obj([h.cid(41)], [(ELEMENT_CHILDREN, 1), (LAST_MODIFIED, 2000), (BLOB, b"q" * 1100)]))

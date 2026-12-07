@@ -58,7 +58,7 @@ def test_list_search_text(snap):
 def test_page_image_parts(snap):
     beat(snap)
     meta, img = server.get_page_image(PAGE_GUID)
-    assert isinstance(img, Image) and meta["parts"] == 2 and meta["strokes"] == 8
+    assert isinstance(img, Image) and meta["parts"] == 2 and meta["strokes"] == 9
     assert meta["created"].startswith("1980-01-01") or meta["created"].startswith("1979-12-31")  # local time
     meta2, _ = server.get_page_image(PAGE_GUID, part=2)
     assert meta2["part"] == 2

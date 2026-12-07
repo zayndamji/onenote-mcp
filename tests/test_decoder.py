@@ -32,7 +32,7 @@ def test_current_version_drops_erased_ink(tmp_path):
     page = read_page(f)
     starts = sorted(s.points[0] for s in page.strokes)
     assert starts == [(1000, 1000), (1000, 40000), (3000, 3000), (4540, 21270), (7000, 7000), (9000, 9000),
-                      (11000, 11000), (12775, 25475)]  # (5000, 9000) was erased
+                      (11000, 11000), (12775, 25475), (13000, 13000)]  # (5000, 9000) was erased
     assert page.unresolved_links == 0
     assert page.title == "Fixture page"
     assert page.version_time == datetime(1980, 1, 1, 0, 33, 20, tzinfo=timezone.utc)
@@ -81,6 +81,9 @@ def test_copies_are_checked_against_their_container(tmp_path):
     assert max(ys) < 100_000  # the damaged copy of the moved stroke (20 m down) was skipped
     assert (9000, 9000) in {s.points[0] for s in page.strokes}  # the stale index entry was not followed
     assert (11000, 11000) in {s.points[0] for s in page.strokes}  # a box not filled in yet checks nothing
+    # container 39 has a stale entry pointing at stroke 10: it is still read as a container
+    assert (13000, 13000) in {s.points[0] for s in page.strokes}
+    assert [s.points[0] for s in page.strokes].count((1000, 1000)) == 1
     assert page.misplaced_strokes == 0 and page.unresolved_links == 0
 
 

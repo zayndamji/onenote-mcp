@@ -19,7 +19,7 @@ It reads the files the OneNote for Mac app keeps on disk, read-only, and draws h
    ```sh
    sh copier/build.sh
    python3 -m venv .venv
-   .venv/bin/pip install -r requirements.txt
+   .venv/bin/pip install -e ".[dev]"
    ```
 
 2. Start the copier in Terminal and leave it running while you use OneNote. Ctrl+C stops it.
@@ -32,13 +32,13 @@ It reads the files the OneNote for Mac app keeps on disk, read-only, and draws h
 
    macOS asks for permission to access other apps' data. To stop it asking on every run, add `bin/onenote-copier` under System Settings, Privacy & Security, Full Disk Access. Grant it to `bin/onenote-copier` only, never to Terminal. Rebuilding the copier needs the grant again.
 
-3. Add the server to your MCP client. For Claude Code:
+3. Add the server to your MCP client. The server command is `<repo>/.venv/bin/onenote-mcp`, over stdio, and it works from any folder. For Claude Code, run this from the repo folder to add it to every project:
 
    ```sh
-   claude mcp add onenote -- "$PWD/.venv/bin/python" -m onenote_mcp
+   claude mcp add -s user onenote -- "$PWD/.venv/bin/onenote-mcp"
    ```
 
-   Run this from the repo folder. Other clients take the same command: `<repo>/.venv/bin/python -m onenote_mcp`, over stdio.
+   To add it to one project only, run `claude mcp add onenote -- "<repo>/.venv/bin/onenote-mcp"` from that project's folder.
 
 | Copier option | What it does |
 | --- | --- |
@@ -80,6 +80,7 @@ Handwriting is not searched or turned into text. Ask the AI to look at the page 
 | Path | What it holds |
 | --- | --- |
 | `copier/` | The copier (Swift), its build script and tests |
+| `pyproject.toml` | Python package and the `onenote-mcp` command |
 | `onenote_mcp/server.py` | The MCP server and its tools |
 | `onenote_mcp/snapshot.py` | Where the copy lives and whether the copier is running |
 | `onenote_mcp/searchindex.py` | Reads the search index |

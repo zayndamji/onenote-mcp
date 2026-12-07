@@ -37,3 +37,6 @@ local/
 
 # Built binaries (the copier gets Full Disk Access; rebuild locally)
 bin/
+
+# Python packaging metadata
+*.egg-info/

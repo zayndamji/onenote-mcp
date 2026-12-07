@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "onenote-mcp"
+version = "0.1.0"
+description = "Local MCP server that reads Microsoft OneNote for Mac notes, handwriting included"
+requires-python = ">=3.10"
+dependencies = ["mcp==2.3.0", "pillow==13.0.0"]
+
+[project.optional-dependencies]
+dev = ["pytest==9.2.0"]
+
+[project.scripts]
+onenote-mcp = "onenote_mcp.server:main"
+
+[tool.setuptools]
+packages = ["onenote_mcp"]

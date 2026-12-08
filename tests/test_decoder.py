@@ -171,3 +171,19 @@ def test_cache_dir_keeps_a_few_decoded_pages_and_is_thread_safe(tmp_path):
     [t.start() for t in threads]
     [t.join() for t in threads]
     assert errors == []
+
+
+def test_pages_being_written_in_tmp_are_found(tmp_path):
+    (tmp_path / "tmp").mkdir()
+    make_cache_file(tmp_path / "tmp" / "000000GF.bin")  # OneNote keeps a page it is writing in cache/tmp
+    cache = CacheDir(tmp_path)
+    f = cache.file_for_page(PAGE_GUID)
+    assert f == tmp_path / "tmp" / "000000GF.bin" and len(cache.page(f).strokes) == 9
+    # the same name in both places is two files; the one with the newer version wins
+    make_cache_file(tmp_path / "000000GF.bin")
+    assert {cache._key(x) for x in cache.page_files()} == {"000000GF.bin", "tmp/000000GF.bin"}
+    when = cache._version["tmp/000000GF.bin"]
+    cache._version["000000GF.bin"] = when.replace(year=1979)
+    assert cache.files_for_pages([PAGE_GUID])[PAGE_GUID] == tmp_path / "tmp" / "000000GF.bin"
+    cache._version["000000GF.bin"] = when.replace(year=1981)
+    assert cache.files_for_pages([PAGE_GUID])[PAGE_GUID] == tmp_path / "000000GF.bin"

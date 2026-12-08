@@ -405,17 +405,21 @@ class CacheDir:
         self._gen = 0  # bumped whenever a file changes
         self._missing: dict[str, int] = {}  # page GUID -> generation in which no file had it
 
+    def _key(self, f: Path) -> str:
+        """The file's path in the cache folder, like "000000GD.bin" or "tmp/000000GF.bin"."""
+        return f.relative_to(self.folder).as_posix()
+
     def _signature(self, f: Path) -> tuple[int, int]:
         st = f.stat()
         return st.st_size, st.st_mtime_ns
 
     def _fresh(self, f: Path) -> bool:
         sig = self._signature(f)
-        if self._sig.get(f.name) != sig:
-            self._sig[f.name] = sig
+        if self._sig.get(self._key(f)) != sig:
+            self._sig[self._key(f)] = sig
             for memo in (self._has_page, self._values, self._version):
-                memo.pop(f.name, None)
-            for key in [k for k in self._pages if k[0] == f.name]:
+                memo.pop(self._key(f), None)
+            for key in [k for k in self._pages if k[0] == self._key(f)]:
                 del self._pages[key]
             self._gen += 1
             return False
@@ -423,33 +427,41 @@ class CacheDir:
 
     @_locked
     def files(self) -> list[Path]:
-        return sorted(self.folder.glob("*.bin")) if self.folder.is_dir() else []
+        """Cache files, including tmp/, where OneNote keeps a page it is writing (a new page can
+        stay there for hours before OneNote moves it into the cache folder)."""
+        if not self.folder.is_dir():
+            return []
+        return sorted(self.folder.glob("*.bin")) + sorted(self.folder.glob("tmp/*.bin"))
 
     @_locked
     def page_files(self) -> list[Path]:
         out = []
         for f in self.files():
-            self._fresh(f)
-            if f.name not in self._has_page:
-                b = f.read_bytes()
-                self._has_page[f.name] = has_page_node(b)
-                if self._has_page[f.name]:
-                    self._values[f.name] = set(GUID_VALUE.findall(b))
-                    self._version[f.name] = version_time(b)
-            if self._has_page[f.name]:
+            try:
+                self._fresh(f)
+                b = f.read_bytes() if self._key(f) not in self._has_page else None
+            except FileNotFoundError:  # moved or removed by the copier since the listing
+                continue
+            if b is not None:
+                self._has_page[self._key(f)] = has_page_node(b)
+                if self._has_page[self._key(f)]:
+                    self._values[self._key(f)] = set(GUID_VALUE.findall(b))
+                    self._version[self._key(f)] = version_time(b)
+            if self._has_page[self._key(f)]:
                 out.append(f)
         return out
 
     @_locked
     def files_for_pages(self, page_guids: list[str]) -> dict[str, Path]:
-        """Each page's own cache file, for the pages that have one, in one pass."""
+        """Each page's own cache file, for the pages that have one, in one pass. If two files hold
+        a page (one in tmp/ while OneNote moves it), the one with the newer version wins."""
         files = self.page_files()
         out = {}
         for g in page_guids:
             needle = uuid.UUID(g).bytes_le
-            f = next((f for f in files if needle in self._values[f.name]), None)
-            if f:
-                out[g] = f
+            found = [f for f in files if needle in self._values[self._key(f)]]
+            if found:
+                out[g] = max(found, key=lambda f: self._version[self._key(f)] or EPOCH_1980)
         return out
 
     @_locked
@@ -466,14 +478,14 @@ class CacheDir:
 
     @_locked
     def version_time(self, f: Path) -> datetime | None:
-        if not self._fresh(f) or f.name not in self._version:
-            self._version[f.name] = version_time(f.read_bytes())
-        return self._version[f.name]
+        if not self._fresh(f) or self._key(f) not in self._version:
+            self._version[self._key(f)] = version_time(f.read_bytes())
+        return self._version[self._key(f)]
 
     @_locked
     def page(self, f: Path, version: int = 0) -> PageInk:
         self._fresh(f)
-        key = (f.name, version)
+        key = (self._key(f), version)
         if key in self._pages:
             self._pages.move_to_end(key)
         else:
@@ -484,8 +496,8 @@ class CacheDir:
 
     @_locked
     def guids_in(self, f: Path, guids: list[str]) -> list[str]:
-        if self._fresh(f) and f.name in self._values:
-            values = self._values[f.name]
+        if self._fresh(f) and self._key(f) in self._values:
+            values = self._values[self._key(f)]
             found = [g for g in guids if uuid.UUID(g).bytes_le in values]
             if found:
                 return found

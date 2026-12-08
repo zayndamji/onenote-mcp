@@ -185,17 +185,20 @@ func findDatabases() -> [String] {
 
 // MARK: - Working cache (15.0/cache): plain file copies of changed files
 
-// Relative paths like "15.0/cache/000000C0.bin", for every regular file in each cache folder.
+// Relative paths like "15.0/cache/000000C0.bin", for every regular file in each cache folder
+// and its tmp folder. OneNote keeps a page it is writing in cache/tmp (a new page can live there
+// for hours) and moves it into cache later.
 func findCacheFiles() -> [String] {
     let fm = FileManager.default
     guard let children = try? fm.contentsOfDirectory(atPath: sourceRoot) else { return [] }
     var found: [String] = []
     for child in children.sorted() {
-        let rel = child + "/cache"
-        guard let files = try? fm.contentsOfDirectory(atPath: sourceRoot + "/" + rel) else { continue }
-        for file in files.sorted() where !file.hasPrefix(".") {
-            if isRegularFileInsideSource(sourceRoot + "/" + rel + "/" + file) {
-                found.append(rel + "/" + file)
+        for rel in [child + "/cache", child + "/cache/tmp"] {
+            guard let files = try? fm.contentsOfDirectory(atPath: sourceRoot + "/" + rel) else { continue }
+            for file in files.sorted() where !file.hasPrefix(".") {
+                if isRegularFileInsideSource(sourceRoot + "/" + rel + "/" + file) {
+                    found.append(rel + "/" + file)
+                }
             }
         }
     }

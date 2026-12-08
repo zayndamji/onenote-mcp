@@ -64,6 +64,9 @@ def main():
     (source / cache_rel).parent.mkdir(parents=True)
     (source / cache_rel).write_bytes(b"first version" * 100)
     (source / cache_rel.parent / "header").write_bytes(b"h" * 72)
+    tmp_rel = Path("15.0/cache/tmp/00000002.bin")  # a page OneNote is still writing
+    (source / tmp_rel).parent.mkdir()
+    (source / tmp_rel).write_bytes(b"new page" * 100)
     assert (source / f"{rel}-wal").stat().st_size > 0, "fixture rows should still be in the WAL"
     copy = dest / rel
 
@@ -77,6 +80,7 @@ def main():
     assert (dest / "manifest.json").exists()
     assert (dest / cache_rel).read_bytes() == b"first version" * 100
     assert (dest / cache_rel.parent / "header").exists()
+    assert (dest / tmp_rel).read_bytes() == b"new page" * 100, "cache/tmp not copied"
     assert not (dest / "heartbeat.json").exists(), "--once writes no heartbeat"
 
     # Loop: copies at start, picks up a change, then stops cleanly on Ctrl+C sent to the parent.
@@ -94,6 +98,11 @@ def main():
         assert wait_for(lambda: (dest / cache_rel).read_bytes() == b"second version" * 100), "cache change not copied"
         (source / cache_rel.parent / "header").unlink()
         assert wait_for(lambda: not (dest / cache_rel.parent / "header").exists()), "deleted cache file kept"
+        (source / tmp_rel).write_bytes(b"new page, more ink" * 100)
+        assert wait_for(lambda: (dest / tmp_rel).read_bytes() == b"new page, more ink" * 100), "cache/tmp change not copied"
+        (source / tmp_rel).rename(source / "15.0/cache/00000002.bin")  # OneNote moves it into cache
+        assert wait_for(lambda: (dest / "15.0/cache/00000002.bin").exists() and not (dest / tmp_rel).exists()), \
+            "moved tmp file not followed"
         proc.send_signal(signal.SIGINT)
         stdout, stderr = proc.communicate(timeout=10)
     finally:

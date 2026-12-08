@@ -256,6 +256,8 @@ def _ink_or_message(f: Path | None, meta: dict, version: int = 0):
         ink = _cachedir().page(f, version)
     except ValueError as e:
         _fail(f"No version {version} of this page: {e}. get_page_versions lists them.")
+    except FileNotFoundError:
+        _fail("OneNote just moved this page's cache file (out of its tmp folder). Call again.")
     if not ink.strokes:
         return None, _with_notice({**meta, "message": "This page has no ink in the cache. Try get_page_text."})
     return ink, None
@@ -520,16 +522,19 @@ def _current() -> tuple[Path, Page | None, dict] | None:
     ids = cache.guids_in(newest, [p.id for p in pages])
     page = next((p for p in pages if p.id in ids), None)
     meta = _page_info(page) if page else {"id": None, "title": None, "note": "Not in the search index yet."}
-    # a page edited later on another device has no file in this Mac's cache until it is opened here
+    # a later-edited page with no file in the snapshot: not opened on this Mac yet, or a copier
+    # too old to copy cache/tmp, where OneNote keeps the page it is writing
     edited = _edited(pages)
     shown_at = edited.get(page.id) if page else cache.version_time(newest)
     later = max((p for p in pages if p.id in edited and p is not page), key=lambda p: edited[p.id], default=None)
     if later and shown_at and (edited[later.id] - shown_at).total_seconds() > BEHIND_SLACK \
             and cache.file_for_page(later.id) is None:
         meta["newer_page"] = (f"The search index shows a later edit on another page, \"{later.title}\" "
-                              f"({later.section}, {_iso(edited[later.id])}), which is not in OneNote's cache on "
-                              f"this Mac, so this is the newest page that can be shown. Tell the user: opening "
-                              f"that page in OneNote on this Mac makes it readable.")
+                              f"({later.section}, {_iso(edited[later.id])}), which has no file in the copier's "
+                              f"snapshot of OneNote's cache, so this is the newest page that can be shown. Tell "
+                              f"the user: if that page was never opened in OneNote on this Mac, opening it there "
+                              f"makes it readable; if it is open there, the copier may need rebuilding and "
+                              f"restarting (sh copier/build.sh).")
     return newest, page, meta
 
 

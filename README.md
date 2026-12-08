@@ -78,7 +78,7 @@ If the search index records a later edit than anything the page cache gives, ima
 
 ## How it works
 
-- The copier copies OneNote's search databases through SQLite's backup API from a read-only connection, and copies each changed cache file. It never changes OneNote's files.
+- The copier copies OneNote's search databases through SQLite's backup API from a read-only connection, and copies each changed cache file, including `cache/tmp`, where OneNote keeps the page you are writing. It never changes OneNote's files.
 - It re-launches itself so macOS checks its own privacy permission, not the terminal's. Its source and destination are fixed in the code.
 - While running it writes `heartbeat.json` every 5 seconds, and `stopped.json` when it stops. The server uses them to say whether the copy is current and why not.
 - The search index gives page titles, sections, notebooks, typed text and OneNote's handwriting guesses. It updates when you switch pages. Page edit times come from the newer of the index and the page cache.

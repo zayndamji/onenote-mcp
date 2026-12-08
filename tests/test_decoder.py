@@ -206,3 +206,21 @@ def test_page_node_record_with_an_exact_size_is_the_newest_version(tmp_path):
     make_cache_file(tmp_path / "p.bin")  # its newest page node's record size is not rounded to 8
     ink = read_page(tmp_path / "p.bin")
     assert ink.version == 2 and len(ink.strokes) == 9
+
+
+def test_pasted_ink_takes_the_placement_its_paste_agrees_on(tmp_path):
+    from .fixtures import PASTE_SHIFT, make_pasted_page
+    make_pasted_page(tmp_path / "p.bin", singles=3)
+    ink = read_page(tmp_path / "p.bin")
+    firsts = sorted(s.points[0] for s in ink.strokes)
+    sources = [(3075 + 1000 * k, 3075) for k in range(5)]
+    pasted = [(x + PASTE_SHIFT[0], y + PASTE_SHIFT[1]) for x, y in sources]
+    assert firsts == sorted(sources + pasted)  # the two doubtful containers follow the other three
+
+
+def test_pasted_ink_keeps_the_first_choice_on_weak_evidence(tmp_path):
+    from .fixtures import LATER_DRAG, PASTE_SHIFT, make_pasted_page
+    make_pasted_page(tmp_path / "p.bin", singles=1)  # one agreeing stroke is not enough
+    firsts = {s.points[0] for s in read_page(tmp_path / "p.bin").strokes}
+    stale = (3075 + 1000 * 4 + PASTE_SHIFT[0] + LATER_DRAG[0], 3075 + PASTE_SHIFT[1] + LATER_DRAG[1])
+    assert stale in firsts

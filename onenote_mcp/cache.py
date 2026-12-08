@@ -22,7 +22,7 @@ import re
 import struct
 import threading
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from itertools import accumulate
@@ -218,12 +218,76 @@ def _newest_first(offs: set[int], parsed: dict[int, Obj], ceiling: int, claims: 
     change LastModifiedTime, so among equally new copies a moved one (nonzero OffsetFromParent)
     beats one that was not moved. Then highest offset (heap slots are reused, so offset alone is
     not age)."""
-    def key(off: int) -> tuple[bool, int, bool, int]:
-        ob = parsed[off]
-        t = ob.props.get(LAST_MODIFIED)
-        return (claims.get(off, 0) <= 1, t if isinstance(t, int) and 0 < t <= ceiling else -1,
-                _offset(ob) != (0, 0), off)
-    return [parsed[o] for o in sorted(offs, key=key, reverse=True)]
+    return [parsed[o] for o in sorted(offs, key=lambda off: (*_rank(parsed[off], off, ceiling, claims), off), reverse=True)]
+
+
+def _rank(ob: Obj, off: int, ceiling: int, claims: dict[int, int]) -> tuple[bool, int, bool]:
+    """What orders an ID's copies, before heap offset: unclaimed by other IDs, time, moved."""
+    t = ob.props.get(LAST_MODIFIED)
+    return (claims.get(off, 0) <= 1, t if isinstance(t, int) and 0 < t <= ceiling else -1, _offset(ob) != (0, 0))
+
+
+def _shape(points: list[tuple[int, int]]) -> tuple | None:
+    """A stroke's shape, without its position: the steps between its points. Pasted ink keeps
+    its shape exactly. Short strokes (dots, dashes) are too alike to tell apart."""
+    if len(points) < 4:
+        return None
+    return tuple((b[0] - a[0], b[1] - a[1]) for a, b in zip(points, points[1:]))
+
+
+PASTE_WINDOW = 30  # s; the containers of one paste carry times this close together
+MIN_VOTES = 3  # agreeing displacements needed to overrule the first choice (one or two decided wrongly as often as rightly)
+
+
+def _settle_moves(strokes: list[Stroke], under: list[int | None], group: list[int | None],
+                  choices: dict[int, tuple[tuple[int, int], list[tuple[int, int]]]]) -> None:
+    """Picks the current copy of ink containers whose copies tie (same time, all moved) but sit
+    at different offsets: ink that was pasted and then dragged, where nothing in the copies says
+    which move came last. A paste or drag moves a whole selection rigidly, so every stroke of a
+    paste sits at the same displacement from the stroke it was copied from. Strokes of the same
+    paste whose containers are not in doubt (same ID prefix, times within PASTE_WINDOW) give that
+    displacement; a container in doubt takes the copy that matches it, and keeps its first
+    choice without at least MIN_VOTES agreeing. Moves strokes in place."""
+    if not choices:
+        return
+    twins: dict[tuple, list[Stroke]] = {}
+    for st, u in zip(strokes, under):
+        if u is None and (k := _shape(st.points)):
+            twins.setdefault(k, []).append(st)
+    agreed: dict[int, list[tuple[datetime, tuple[int, int]]]] = {}  # ID prefix -> (time, displacement)
+    for st, u, g in zip(strokes, under, group):
+        if u is None and g is not None and st.time and (k := _shape(st.points)):
+            for tw in twins[k]:
+                if tw is not st:
+                    d = (st.points[0][0] - tw.points[0][0], st.points[0][1] - tw.points[0][1])
+                    agreed.setdefault(g, []).append((st.time, d))
+    members: dict[int, list[Stroke]] = {}
+    for st, u in zip(strokes, under):
+        if u is not None:
+            members.setdefault(u, []).append(st)
+    for cid, (chosen, others) in choices.items():
+        mine = members.get(cid, [])
+        when = next((st.time for st in mine if st.time), None)
+        if when is None:
+            continue
+        votes = Counter(d for t, d in agreed.get(cid >> 8, []) if abs((t - when).total_seconds()) <= PASTE_WINDOW)
+        if not votes:
+            continue
+
+        def score(at: tuple[int, int]) -> int:
+            sx, sy = at[0] - chosen[0], at[1] - chosen[1]
+            total = 0
+            for st in mine:
+                k = _shape(st.points)
+                for tw in twins.get(k, []) if k else []:
+                    total += votes[(st.points[0][0] + sx - tw.points[0][0], st.points[0][1] + sy - tw.points[0][1])]
+            return total
+
+        best = max([chosen] + others, key=score)
+        if best != chosen and score(best) >= MIN_VOTES and score(best) > score(chosen):
+            sx, sy = best[0] - chosen[0], best[1] - chosen[1]
+            for st in mine:
+                st.points = [(x + sx, y + sy) for x, y in st.points]
 
 
 def _stroke_props(ob: Obj, index: dict[int, set[int]], parsed: dict[int, Obj]) -> dict:
@@ -316,14 +380,18 @@ def read_page(path: Path, version: int = 0) -> PageInk:
             claims[o] = claims.get(o, 0) + 1
     seen: set[int] = set()
     px, py = _offset(page)
-    # (ID, offset to page coordinates, ink box of the nearest ink container above, its time)
-    stack = [(i, px, py, None, None) for i in page.oids]
+    # (ID, offset to page coordinates, ink box of the nearest ink container above, its time,
+    # the nearest ink container above whose copy is in doubt, the nearest ink container above)
+    stack = [(i, px, py, None, None, None, None) for i in page.oids]
     strokes: list[Stroke] = []
+    under: list[int | None] = []  # per stroke: the container in doubt above it
+    group: list[int | None] = []  # per stroke: its ink container's ID prefix
+    choices: dict[int, tuple[tuple[int, int], list[tuple[int, int]]]] = {}
     unresolved = misplaced = 0
     created: list[int] = []
     edits: list[int] = [page.props.get(LAST_MODIFIED, 0)]
     while stack:
-        i, dx, dy, box, when = stack.pop()
+        i, dx, dy, box, when, doubt, container = stack.pop()
         if i in seen:
             continue
         seen.add(i)
@@ -343,6 +411,8 @@ def read_page(path: Path, version: int = 0) -> PageInk:
                         stroke.points = [(x + dx, y + dy) for x, y in stroke.points]
                     stroke.time = when
                     strokes.append(stroke)
+                    under.append(doubt)
+                    group.append(container >> 8 if container is not None else None)
                     break
             else:
                 misplaced += 1
@@ -358,11 +428,20 @@ def read_page(path: Path, version: int = 0) -> PageInk:
             when = _when(t)
         ox, oy = _offset(ob)
         own = _box(ob)
+        if any(k in ob.props for k in INK_BOX):
+            container = i
+            rank = _rank(ob, ob.off, ceiling, claims)
+            others = sorted({_offset(c) for c in copies if c is not ob and _box(c) is not False
+                             and _rank(c, c.off, ceiling, claims) == rank} - {(ox, oy)})
+            if rank[2] and others:  # moved copies of the same time at different places
+                choices[i] = ((ox, oy), others)
+                doubt = i
         if own is None and any(k in ob.props for k in INK_BOX):
             child_box = None  # an ink container whose box is not filled in yet: check nothing
         else:
             child_box = box if own is None else (own or None)  # a damaged box checks nothing
-        stack.extend((c, dx + ox, dy + oy, child_box, when) for c in ob.oids)
+        stack.extend((c, dx + ox, dy + oy, child_box, when, doubt, container) for c in ob.oids)
+    _settle_moves(strokes, under, group, choices)
     title = None
     for ob in parsed.values():
         t = ob.props.get(CACHED_TITLE)

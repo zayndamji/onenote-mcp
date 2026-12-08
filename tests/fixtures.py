@@ -213,3 +213,37 @@ def make_snapshot(root: Path) -> Path:
     (v / "cache" / "00000011.bin").write_bytes(b"\x00" * 4096)  # a file with no page node
     make_search_index(v / "FullTextSearchIndex" / "{FIXTURE}{1}.db")
     return root
+
+
+PASTE_SHIFT = (500, 20000)   # where the pasted copy sits, relative to the ink it was copied from
+LATER_DRAG = (7000, -3000)   # a second, stale placement of some pasted containers
+
+
+def make_pasted_page(path: Path, singles: int = 3, total: int = 5) -> None:
+    """Five strokes, and a pasted copy of them PASTE_SHIFT away. The first `singles` pasted
+    containers have one copy; the rest have two copies of the same time: the right one, and a
+    stale one LATER_DRAG further, stored after it (so the plain copy order picks the stale one).
+    Pasted ink is stored in local coordinates, placed by its container's offset."""
+    g = uuid.UUID(PAGE_GUID).bytes_le
+    h = Heap(int.from_bytes(g[:3], "little"))
+    h.add(1, 0x120048, obj([], [(INKWIDTH, f32bits(75.0))]))
+    kids = []
+    for k in range(total):
+        local = [(75 + j * 20, 75 + j * (5 + k)) for j in range(5)]  # a different shape each
+        base = (3000 + 1000 * k, 3000)
+        h.add(10 + k, 0x20047, obj([h.cid(1)], [(INKPATH, stroke_path([(x + base[0], y + base[1]) for x, y in local])),
+                                               (STROKE_PROPS, None)]))
+        h.add(20 + k, 0x2003B, obj([h.cid(10 + k)], [(INKSTROKES, 1)]))
+        h.add(30 + k, 0x60014, obj([h.cid(20 + k)], [(INKDATA, None), (LAST_MODIFIED, 100)]
+                                   + ink_box(base[0], base[1], 200, 200)))
+        h.add(40 + k, 0x20047, obj([h.cid(1)], [(INKPATH, stroke_path(local)), (STROKE_PROPS, None)]))
+        h.add(50 + k, 0x2003B, obj([h.cid(40 + k)], [(INKSTROKES, 1)]))
+        right = (base[0] + PASTE_SHIFT[0], base[1] + PASTE_SHIFT[1])
+        placements = [right] if k < singles else [right, (right[0] + LATER_DRAG[0], right[1] + LATER_DRAG[1])]
+        for at in placements:
+            h.add(60 + k, 0x60014, obj([h.cid(50 + k)], [(INKDATA, None), (LAST_MODIFIED, 500)]
+                                       + ink_box(0, 0, 200, 200) + offset(*at)))
+        kids += [h.cid(30 + k), h.cid(60 + k)]
+    h.add(90, 0x6000C, obj(kids, [(ELEMENT_CHILDREN, len(kids)), (LAST_MODIFIED, 500)]))
+    h.add(None, JCID_PAGE, obj([h.cid(90)], [(ELEMENT_CHILDREN, 1), (LAST_MODIFIED, 600), (BLOB, b"p" * 1100)]))
+    path.write_bytes(h.finish())

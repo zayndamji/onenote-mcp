@@ -10,7 +10,8 @@ It reads the files the OneNote for Mac app keeps on disk, read-only, and draws h
 - Searches page titles, typed text and OneNote's own handwriting recognition
 - Draws a page's handwriting and drawings as PNG images like OneNote does: pen colour, pressure-sensitive width, smooth round strokes, under the page's title and date
 - Shows a whole long page in one overview image, and close-ups of small writing
-- Shows the page you are writing on right now, within about 10 seconds of the app
+- Shows the page you are writing on right now, within about 10 seconds of the app, or only what you wrote in the last few minutes
+- Shows earlier saved versions of a page, including work you erased
 - Tells the AI to ask you to start the copier when the copy is out of date
 
 ## Quick start
@@ -53,17 +54,19 @@ It reads the files the OneNote for Mac app keeps on disk, read-only, and draws h
 | `status` | Whether the copier is running, when it last copied, and what the copy holds |
 | `list_sections` | Notebooks and sections, with page counts and when each was last edited |
 | `list_pages` | Pages with their IDs, grouped by notebook and section; filter by notebook or section, page through with `offset` |
-| `recent_pages` | Pages edited most recently; `since` keeps pages edited after a date or time |
+| `recent_pages` | Pages edited most recently; `since` keeps pages edited after a date, a time or a time ago (`15m`, `2h`) |
 | `search` | Pages whose title, typed text or handwriting recognition contains the query words |
 | `get_page_text` | A page's typed text, in page order |
 | `get_page_overview` | The whole page in one small image, its letter-size parts side by side and numbered |
 | `get_page_image` | A page's ink as a PNG, one letter-size part at a time (up to 4 with `last_part`); `zoom` (1 to 3) for sharper images |
 | `get_page_region` | A close-up of one rectangle of a part, given in pixels of the zoom 1 part image, with its own `zoom` (1 to 3) |
 | `current_page` | The page you edited last, as a PNG; takes `zoom` too |
+| `get_page_changes` | Only the ink written since a time (default the last 15 minutes) on a page or the current page, with earlier ink greyed |
+| `get_page_versions` | A page's saved versions; pass `version` to the three image tools to see one |
 
 Search also matches OneNote's handwriting recognition, which helps find pages but is often wrong, especially for maths. Handwriting is never turned into page text: the AI reads it from the page images.
 
-If the search index records a later edit than anything the page cache gives, image results say so, since the image may lack that edit. Edits made on another device reach the Mac's cache when you open the page in OneNote on the Mac.
+If the search index records a later edit than anything the page cache gives, image results say so, since the image may lack that edit. `current_page` also says when another page was edited later but is not on this Mac yet. Edits made on another device reach the Mac's cache when you open the page in OneNote on the Mac. Image results also say when a page has typed text, which the images do not draw.
 
 ## Development
 

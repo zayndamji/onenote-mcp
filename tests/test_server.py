@@ -233,3 +233,79 @@ def test_warns_when_the_index_has_a_later_edit_than_the_image(snap):
     assert ", 5 min after the newest part" in server._behind(page(300), ink)
     assert ", 3 h 20 min after" in server._behind(page(12_000), ink)
     assert server._behind(None, ink) is None
+
+
+def test_changes_show_only_recent_ink(snap):
+    beat(snap)
+    # container 36's stroke changed at 1980-01-01 00:43:20 UTC, everything else by 00:33:20
+    meta, img = server.get_page_changes(PAGE_GUID, since="1980-01-01T00:40:00+00:00", zoom=2)
+    assert meta["new_strokes"] == 1 and meta["of_strokes"] == 9
+    assert meta["new_ink_from"] == meta["new_ink_to"]
+    assert set(meta["region"]) == {"part", "x1", "y1", "x2", "y2"} and meta["parts_with_new_ink"] == [1]
+    from PIL import Image as PILImage
+    import io
+    assert list(PILImage.open(io.BytesIO(img.data)).size) == meta["image_size"]
+    none = server.get_page_changes(PAGE_GUID, since="15m")[0]
+    assert none["new_strokes"] == 0 and "The newest ink is from 19" in none["message"]  # 1980 UTC, in local time
+    assert server.get_page_changes(since="1980-01-01T00:40:00+00:00")[0]["title"] == "Fixture page"  # current page
+    with pytest.raises(ToolError, match="since must be"):
+        server.get_page_changes(PAGE_GUID, since="yesterday")
+
+
+def test_since_takes_a_time_ago():
+    now = datetime.now().astimezone()
+    for text, secs in (("90s", 90), ("15m", 900), ("2 h", 7200), ("3 days ago", 259200), ("1.5h", 5400)):
+        assert abs((now - server._since(text)).total_seconds() - secs) < 5, text
+    assert server._since("") is None
+
+
+def test_versions_and_old_images(snap):
+    beat(snap)
+    out = server.get_page_versions(PAGE_GUID)[0]
+    assert out["versions"] == 2 and [v["version"] for v in out["list"]] == [2, 1]
+    old = server.get_page_image(PAGE_GUID, version=1)[0]
+    assert old["version"] == "1 of 2" and old["strokes"] == 2 and "not the current page" in old["old_version"]
+    assert "behind_latest_edit" not in old  # old versions are not compared with the latest edit
+    cur = server.get_page_image(PAGE_GUID)[0]
+    assert cur["version"] == "2 of 2" and "old_version" not in cur
+    assert server.get_page_overview(PAGE_GUID, version=1)[0]["strokes"] == 2
+    assert server.get_page_region(PAGE_GUID, 1, 0, 0, 300, 300, version=1)[0]["version"] == "1 of 2"
+    with pytest.raises(ToolError, match="No version 3 of this page"):
+        server.get_page_image(PAGE_GUID, version=3)
+
+
+def test_typed_text_is_flagged_on_images(snap):
+    beat(snap)
+    meta = server.get_page_image(PAGE_GUID)[0]
+    assert meta["typed_text"] == "This page also has 1 line of typed text that the images do not draw: call get_page_text."
+
+
+def test_current_page_names_a_newer_page_not_in_the_cache(snap):
+    beat(snap)
+    import sqlite3
+    from .fixtures import filetime
+    assert "newer_page" not in server.current_page()[0]
+    con = sqlite3.connect(snap / "15.0" / "FullTextSearchIndex" / "{FIXTURE}{1}.db")
+    con.execute("UPDATE Entities SET LastModifiedTime = ? WHERE Title = 'Other page'", (filetime(1_800_000_000),))
+    con.commit()
+    con.close()
+    meta = server.current_page()[0]
+    assert meta["title"] == "Fixture page" and meta["newer_page"].startswith('The search index shows a later edit on another page, "Other page"')
+
+
+def test_counts_and_coordinates_are_checked(snap):
+    beat(snap)
+    for call, message in [(lambda: server.search("page", limit=0), "limit must be at least 1"),
+                          (lambda: server.recent_pages(limit=-1), "limit must be at least 1"),
+                          (lambda: server.list_pages(offset=-1), "offset must be at least 0"),
+                          (lambda: server.get_page_versions(PAGE_GUID, limit=0), "limit must be at least 1"),
+                          (lambda: server.get_page_region(PAGE_GUID, 1, float("nan"), 0, 10, 10), "must be numbers")]:
+        with pytest.raises(ToolError, match=message):
+            call()
+    side = server.MAX_REGION_SIDE
+    server.MAX_REGION_SIDE = 500  # the fixture page is too small to go over 3000 px at zoom 1
+    try:
+        with pytest.raises(ToolError, match="even at zoom 1"):
+            server.get_page_region(PAGE_GUID, 1, 0, 0, 800, 1000, zoom=1)
+    finally:
+        server.MAX_REGION_SIDE = side

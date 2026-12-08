@@ -119,3 +119,55 @@ def test_last_edit_is_the_newest_drawn_object(tmp_path):
     ink = read_page(tmp_path / "p.bin")
     assert ink.version_time == datetime(1980, 1, 1, 0, 33, 20, tzinfo=timezone.utc)  # page node: 2000 s
     assert ink.last_edit == datetime(1980, 1, 1, 0, 43, 20, tzinfo=timezone.utc)  # container 36: 2600 s
+
+
+def test_versions_and_stroke_times(tmp_path):
+    from datetime import timedelta
+    make_cache_file(tmp_path / "p.bin")
+    new = read_page(tmp_path / "p.bin")
+    assert new.versions == [datetime(1980, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=t) for t in (1000, 2000)]
+    assert new.version == 2 and len(new.strokes) == 9
+    old = read_page(tmp_path / "p.bin", 1)  # before the erase and the later strokes
+    assert old.version == 1 and sorted(s.points[0] for s in old.strokes) == [(1000, 1000), (5000, 9000)]
+    assert read_page(tmp_path / "p.bin", 2).strokes == new.strokes
+    with pytest.raises(ValueError, match="from 1 to 2"):
+        read_page(tmp_path / "p.bin", 3)
+    # a stroke's time is its ink container's LastModifiedTime
+    times = {s.points[0]: s.time for s in new.strokes}
+    epoch = datetime(1980, 1, 1, tzinfo=timezone.utc)
+    assert times[(1000, 1000)] == epoch + timedelta(seconds=1)
+    assert times[(12775, 25475)] == epoch + timedelta(seconds=2600)  # container 36, moved 12700, 25400
+
+
+def test_cache_dir_keeps_a_few_decoded_pages_and_is_thread_safe(tmp_path):
+    import os, threading, time
+    from onenote_mcp import cache as cache_mod
+    for i in range(12):
+        make_cache_file(tmp_path / f"{i:08d}.bin")
+    cache = CacheDir(tmp_path)
+    for f in cache.page_files():
+        cache.page(f)
+    assert len(cache._pages) == cache_mod.MAX_DECODED
+    errors, stop = [], time.time() + 1.5
+
+    def reader():
+        while time.time() < stop:
+            try:
+                f = cache.file_for_page(PAGE_GUID)
+                cache.files_for_pages([PAGE_GUID]); cache.version_time(f); cache.page(f)
+            except Exception as e:  # noqa: BLE001 - any error is a failure here
+                errors.append(repr(e))
+
+    def writer():  # the copier replacing files while tools read them
+        n = 0
+        while time.time() < stop:
+            f = tmp_path / f"{n % 12:08d}.bin"
+            tmp = f.with_suffix(".tmp")
+            tmp.write_bytes(f.read_bytes() + b"\0" * 8)
+            os.replace(tmp, f)
+            n += 1
+
+    threads = [threading.Thread(target=reader) for _ in range(4)] + [threading.Thread(target=writer)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert errors == []

@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import re
 import struct
+import threading
 import uuid
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from itertools import accumulate
 from pathlib import Path
@@ -52,6 +54,10 @@ class Stroke:
     color: tuple[int, int, int]
     width: float  # 1/100 mm, the pen width at half pressure
     pressure: list[float] | None = None  # per point, 0 to 1; None when the pen recorded none
+    # When it was written or last changed: the LastModifiedTime of the nearest object above it,
+    # normally its own ink container (OneNote makes about one per stroke; ink containers have no
+    # CreationTimeStamp, and moving ink does not change LastModifiedTime). None when unknown.
+    time: datetime | None = None
 
 
 @dataclass
@@ -67,6 +73,8 @@ class PageInk:
     # drawn from. OneNote does not restamp the page node on every edit, so version_time (the
     # page node's) can be hours or days older than this.
     last_edit: datetime | None = None
+    versions: list[datetime] = field(default_factory=list)  # saved versions (page node times), oldest first
+    version: int = 0  # the one drawn, 1 = oldest; the newest unless asked
 
 
 def _record_jcid(b: bytes, ob: Obj) -> int | None:
@@ -196,17 +204,17 @@ def _box(ob: Obj) -> tuple[float, float, float, float] | None | bool:
     return x, y, w, h
 
 
-def _newest_first(offs: set[int], parsed: dict[int, Obj], latest: int, claims: dict[int, int]) -> list[Obj]:
+def _newest_first(offs: set[int], parsed: dict[int, Obj], ceiling: int, claims: dict[int, int]) -> list[Obj]:
     """An ID's copies, best first. The index keeps stale entries whose slot now holds another
-    object, so copies no other ID points at come first. Then newest by LastModifiedTime when it
-    is plausible (up to a day after latest, the time the file was written; an object's time can
-    be days after the page node's, which OneNote does not restamp on every edit). Moving ink does not change LastModifiedTime, so among equally new copies a moved
-    one (nonzero OffsetFromParent) beats one that was not moved. Then highest offset (heap slots
-    are reused, so offset alone is not age)."""
+    object, so copies no other ID points at come first. Then newest by LastModifiedTime up to
+    ceiling (later times are damage, or for an old version, later edits). Moving ink does not
+    change LastModifiedTime, so among equally new copies a moved one (nonzero OffsetFromParent)
+    beats one that was not moved. Then highest offset (heap slots are reused, so offset alone is
+    not age)."""
     def key(off: int) -> tuple[bool, int, bool, int]:
         ob = parsed[off]
         t = ob.props.get(LAST_MODIFIED)
-        return (claims.get(off, 0) <= 1, t if isinstance(t, int) and 0 < t <= latest + DAY else -1,
+        return (claims.get(off, 0) <= 1, t if isinstance(t, int) and 0 < t <= ceiling else -1,
                 _offset(ob) != (0, 0), off)
     return [parsed[o] for o in sorted(offs, key=key, reverse=True)]
 
@@ -266,30 +274,49 @@ def _stroke(ob: Obj, index: dict[int, set[int]], parsed: dict[int, Obj], box=Non
     return Stroke(points, color, width, pressure)
 
 
-def read_page(path: Path) -> PageInk:
+def read_page(path: Path, version: int = 0) -> PageInk:
+    """The page as drawn at a saved version: 1 is the oldest, 0 (default) the newest. Raises
+    ValueError for a version the file does not have."""
     b = path.read_bytes()
     index, parsed = build_index(b)
     pages = page_nodes(b, parsed)
     if not pages:
+        if version:
+            raise ValueError("this page has no saved versions in the cache")
         return PageInk(path.name, None, None, [], 0)
-    page = max(pages, key=lambda o: (o.props.get(LAST_MODIFIED, 0), len(o.oids)))
-    # Objects can be days newer than the page node, but not newer than the file (a day's slack
-    # for device clocks): later times are damage.
-    latest = max(page.props.get(LAST_MODIFIED, 0), int(path.stat().st_mtime - EPOCH_1980.timestamp()))
+    by_time: dict[int, Obj] = {}  # one page node per saved version (ties: more links)
+    for o in pages:
+        t = o.props.get(LAST_MODIFIED, 0)
+        if t not in by_time or len(o.oids) > len(by_time[t].oids):
+            by_time[t] = o
+    times = sorted(by_time)
+    if not 0 <= version <= len(times):
+        raise ValueError(f"version must be from 1 to {len(times)}, or 0 for the newest")
+    k = (version or len(times)) - 1
+    page = by_time[times[k]]
+    latest = times[k]
+    if k + 1 < len(times):
+        # an old version: OneNote does not restamp the page node on every edit, so objects
+        # changed after it count until the next version starts
+        ceiling = times[k + 1] - 1
+    else:
+        # Objects can be days newer than the page node, but not newer than the file (a day's
+        # slack for device clocks): later times are damage.
+        ceiling = max(latest, int(path.stat().st_mtime - EPOCH_1980.timestamp())) + DAY
     claims: dict[int, int] = {}
     for offs in index.values():
         for o in offs:
             claims[o] = claims.get(o, 0) + 1
     seen: set[int] = set()
     px, py = _offset(page)
-    # (ID, offset to page coordinates, ink box of the nearest ink container above)
-    stack = [(i, px, py, None) for i in page.oids]
+    # (ID, offset to page coordinates, ink box of the nearest ink container above, its time)
+    stack = [(i, px, py, None, None) for i in page.oids]
     strokes: list[Stroke] = []
     unresolved = misplaced = 0
     created: list[int] = []
     edits: list[int] = [page.props.get(LAST_MODIFIED, 0)]
     while stack:
-        i, dx, dy, box = stack.pop()
+        i, dx, dy, box, when = stack.pop()
         if i in seen:
             continue
         seen.add(i)
@@ -297,7 +324,7 @@ def read_page(path: Path) -> PageInk:
         if not offs:
             unresolved += 1
             continue
-        copies = _newest_first(offs, parsed, latest, claims)
+        copies = _newest_first(offs, parsed, ceiling, claims)
         # What an ID is comes from its best copy: a stale entry can point at some other stroke.
         if isinstance(copies[0].props.get(INKPATH), bytes):
             # Strokes have no timestamp. A slot can hold a damaged copy, or another stroke
@@ -307,6 +334,7 @@ def read_page(path: Path) -> PageInk:
                 if stroke:
                     if dx or dy:
                         stroke.points = [(x + dx, y + dy) for x, y in stroke.points]
+                    stroke.time = when
                     strokes.append(stroke)
                     break
             else:
@@ -315,27 +343,28 @@ def read_page(path: Path) -> PageInk:
         copies = [c for c in copies if not isinstance(c.props.get(INKPATH), bytes)]
         ob = next((c for c in copies if _box(c) is not False), copies[0])
         c_ = ob.props.get(CREATED)
-        if isinstance(c_, int) and 0 < c_ <= latest + DAY:
+        if isinstance(c_, int) and 0 < c_ <= ceiling:
             created.append(c_)
         t = ob.props.get(LAST_MODIFIED)
-        if isinstance(t, int) and 0 < t <= latest + DAY:
+        if isinstance(t, int) and 0 < t <= ceiling:
             edits.append(t)
+            when = _when(t)
         ox, oy = _offset(ob)
         own = _box(ob)
         if own is None and any(k in ob.props for k in INK_BOX):
             child_box = None  # an ink container whose box is not filled in yet: check nothing
         else:
             child_box = box if own is None else (own or None)  # a damaged box checks nothing
-        stack.extend((c, dx + ox, dy + oy, child_box) for c in ob.oids)
+        stack.extend((c, dx + ox, dy + oy, child_box, when) for c in ob.oids)
     title = None
     for ob in parsed.values():
         t = ob.props.get(CACHED_TITLE)
         if isinstance(t, bytes):
             title = t.decode("utf-16-le", "replace").rstrip("\x00")
             break
-    when = _when(page.props.get(LAST_MODIFIED))
     born = EPOCH_1980 + timedelta(seconds=min(created)) if created else None
-    return PageInk(path.name, title, when, strokes, unresolved, misplaced, born, _when(max(edits)))
+    return PageInk(path.name, title, _when(latest), strokes, unresolved, misplaced, born, _when(max(edits)),
+                   [_when(t) for t in times], k + 1)
 
 
 def _when(lmt) -> datetime | None:
@@ -348,17 +377,31 @@ def version_time(b: bytes) -> datetime | None:
     return _when(max((o.props.get(LAST_MODIFIED, 0) for o in page_nodes(b, {})), default=0))
 
 
+MAX_DECODED = 8  # decoded pages kept in memory; a long page's strokes take tens of MB
+
+
+def _locked(fn):
+    def run(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+    run.__name__, run.__doc__ = fn.__name__, fn.__doc__
+    return run
+
+
 class CacheDir:
     """A cache folder (the copier's mirror of 15.0/cache). Results are memoized per file
-    by size and modification time, so only files the copier refreshed are read again."""
+    by size and modification time, so only files the copier refreshed are read again.
+    Tool calls run in threads and the copier changes files under them, so every public method
+    holds one lock."""
 
     def __init__(self, folder: Path):
         self.folder = folder
+        self._lock = threading.RLock()
         self._sig: dict[str, tuple[int, int]] = {}
         self._has_page: dict[str, bool] = {}
         self._values: dict[str, set[bytes]] = {}  # 16-byte values (GUIDs) in a page file
         self._version: dict[str, datetime | None] = {}
-        self._pages: dict[str, PageInk] = {}
+        self._pages: OrderedDict[tuple[str, int], PageInk] = OrderedDict()  # (file, version), least recent first
         self._gen = 0  # bumped whenever a file changes
         self._missing: dict[str, int] = {}  # page GUID -> generation in which no file had it
 
@@ -370,15 +413,19 @@ class CacheDir:
         sig = self._signature(f)
         if self._sig.get(f.name) != sig:
             self._sig[f.name] = sig
-            for memo in (self._has_page, self._values, self._version, self._pages):
+            for memo in (self._has_page, self._values, self._version):
                 memo.pop(f.name, None)
+            for key in [k for k in self._pages if k[0] == f.name]:
+                del self._pages[key]
             self._gen += 1
             return False
         return True
 
+    @_locked
     def files(self) -> list[Path]:
         return sorted(self.folder.glob("*.bin")) if self.folder.is_dir() else []
 
+    @_locked
     def page_files(self) -> list[Path]:
         out = []
         for f in self.files():
@@ -393,6 +440,7 @@ class CacheDir:
                 out.append(f)
         return out
 
+    @_locked
     def files_for_pages(self, page_guids: list[str]) -> dict[str, Path]:
         """Each page's own cache file, for the pages that have one, in one pass."""
         files = self.page_files()
@@ -404,6 +452,7 @@ class CacheDir:
                 out[g] = f
         return out
 
+    @_locked
     def file_for_page(self, page_guid: str) -> Path | None:
         """The page's own cache file: a page-node file that contains the page's GUID."""
         f = self.files_for_pages([page_guid]).get(page_guid)
@@ -415,17 +464,25 @@ class CacheDir:
             self._missing[page_guid] = self._gen
         return f
 
+    @_locked
     def version_time(self, f: Path) -> datetime | None:
         if not self._fresh(f) or f.name not in self._version:
             self._version[f.name] = version_time(f.read_bytes())
         return self._version[f.name]
 
-    def page(self, f: Path) -> PageInk:
+    @_locked
+    def page(self, f: Path, version: int = 0) -> PageInk:
         self._fresh(f)
-        if f.name not in self._pages:
-            self._pages[f.name] = read_page(f)
-        return self._pages[f.name]
+        key = (f.name, version)
+        if key in self._pages:
+            self._pages.move_to_end(key)
+        else:
+            self._pages[key] = read_page(f, version)
+            while len(self._pages) > MAX_DECODED:
+                self._pages.popitem(last=False)
+        return self._pages[key]
 
+    @_locked
     def guids_in(self, f: Path, guids: list[str]) -> list[str]:
         if self._fresh(f) and f.name in self._values:
             values = self._values[f.name]

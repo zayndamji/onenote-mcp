@@ -31,6 +31,10 @@ from pathlib import Path
 from .onestore import Bad, Obj, decode_ink_path, parse_object
 
 JCID_PAGE = 0x6000B
+# A property only page nodes have (seen on every page node record and on no other record type).
+# Small pages store every object without a record header, so this is how their page
+# nodes are found.
+PAGE_MARK = 0x24001D5F
 INKPATH = 0x1C00340B
 INKCOLOR = 0x1400340F
 INKWIDTH = 0x1400340D
@@ -77,10 +81,16 @@ class PageInk:
     version: int = 0  # the one drawn, 1 = oldest; the newest unless asked
 
 
+def _record_size_ok(s8: int, size: int) -> bool:
+    """A record header's size is the object's size, usually rounded up to 8 (about 1 in 5 page
+    node records gives it exactly)."""
+    return s8 in (size, (size + 7) & ~7)
+
+
 def _record_jcid(b: bytes, ob: Obj) -> int | None:
     if ob.off >= 8:
         s8, jc = struct.unpack_from("<II", b, ob.off - 8)
-        if s8 == ((ob.end - ob.off + 7) & ~7) and jc < 0x200000:
+        if _record_size_ok(s8, ob.end - ob.off) and jc < 0x200000:
             return jc
     return None
 
@@ -112,7 +122,7 @@ def build_index(b: bytes) -> tuple[dict[int, set[int]], dict[int, Obj]]:
             if not 0 < s8 < 1 << 24 or jc >= 0x200000 or rec + 8 + s8 > n:
                 continue
             ob = _try_parse(b, rec + 8, parsed)
-            if ob and (ob.size + 7) & ~7 == s8:
+            if ob and _record_size_ok(s8, ob.size):
                 index.setdefault(i, set()).add(ob.off)
             continue
         off, size8 = (v >> 15) * 8, (v >> 8) & 0x7F
@@ -133,9 +143,10 @@ def build_index(b: bytes) -> tuple[dict[int, set[int]], dict[int, Obj]]:
 
 
 def page_nodes(b: bytes, parsed: dict[int, Obj]) -> list[Obj]:
-    """Every page node copy: found by its record header, since page nodes are often too big
-    for the short index form."""
-    found = {ob.off: ob for ob in parsed.values() if _record_jcid(b, ob) == JCID_PAGE}
+    """Every page node copy: by its record header (page nodes are often too big for the short
+    index form), or among the parsed objects by PAGE_MARK (small pages have no record headers)."""
+    found = {ob.off: ob for ob in parsed.values()
+             if _record_jcid(b, ob) == JCID_PAGE or (PAGE_MARK in ob.props and LAST_MODIFIED in ob.props)}
     pat = struct.pack("<I", JCID_PAGE)
     i = b.find(pat)
     while i >= 0:
@@ -143,27 +154,23 @@ def page_nodes(b: bytes, parsed: dict[int, Obj]) -> list[Obj]:
         if start % 8 == 0 and start not in found:
             s8 = struct.unpack_from("<I", b, i - 4)[0] if i >= 4 else 0
             ob = _try_parse(b, start, {}) if 0 < s8 < 1 << 24 else None
-            if ob and (ob.size + 7) & ~7 == s8:
+            if ob and _record_size_ok(s8, ob.size):
                 found[start] = ob
         i = b.find(pat, i + 1)
     return list(found.values())
 
 
+def quick_page_nodes(b: bytes) -> list[Obj]:
+    """Page nodes found without the ID index where possible: by record headers, else (a small
+    page, no headers) through the index if the file has PAGE_MARK at all."""
+    nodes = page_nodes(b, {})
+    if not nodes and struct.pack("<I", PAGE_MARK) in b:
+        nodes = page_nodes(b, build_index(b)[1])
+    return nodes
+
+
 def has_page_node(b: bytes) -> bool:
-    pat = struct.pack("<I", JCID_PAGE)
-    i = b.find(pat)
-    while i >= 0:
-        if (i + 4) % 8 == 0 and i >= 4:
-            s8 = struct.unpack_from("<I", b, i - 4)[0]
-            if 0 < s8 < 1 << 24:
-                try:
-                    ob = parse_object(b, i + 4)
-                    if (ob.size + 7) & ~7 == s8:
-                        return True
-                except (Bad, IndexError, struct.error):
-                    pass
-        i = b.find(pat, i + 1)
-    return False
+    return bool(quick_page_nodes(b))
 
 
 def _f32(v: int) -> float:
@@ -372,9 +379,10 @@ def _when(lmt) -> datetime | None:
 
 
 def version_time(b: bytes) -> datetime | None:
-    """When the page was last changed: the newest page node's LastModifiedTime. A quick read of
-    record headers only, which gives the same time as read_page."""
-    return _when(max((o.props.get(LAST_MODIFIED, 0) for o in page_nodes(b, {})), default=0))
+    """When the page was last saved: the newest page node's LastModifiedTime, read quickly
+    (quick_page_nodes). A page whose newest node has no record header reads a little older here
+    than in read_page."""
+    return _when(max((o.props.get(LAST_MODIFIED, 0) for o in quick_page_nodes(b)), default=0))
 
 
 MAX_DECODED = 8  # decoded pages kept in memory; a long page's strokes take tens of MB

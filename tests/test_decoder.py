@@ -187,3 +187,22 @@ def test_pages_being_written_in_tmp_are_found(tmp_path):
     assert cache.files_for_pages([PAGE_GUID])[PAGE_GUID] == tmp_path / "tmp" / "000000GF.bin"
     cache._version["000000GF.bin"] = when.replace(year=1981)
     assert cache.files_for_pages([PAGE_GUID])[PAGE_GUID] == tmp_path / "000000GF.bin"
+
+
+def test_small_pages_without_record_headers_are_read(tmp_path):
+    from .fixtures import make_small_page_file
+    from onenote_mcp.cache import has_page_node, version_time
+    make_small_page_file(tmp_path / "00000084.bin")
+    b = (tmp_path / "00000084.bin").read_bytes()
+    assert has_page_node(b)
+    assert version_time(b) == datetime(1980, 1, 1, 0, 13, 20, tzinfo=timezone.utc)  # 800 s
+    ink = read_page(tmp_path / "00000084.bin")
+    assert [s.points for s in ink.strokes] == [[(1500, 1500), (2500, 1700)]] and ink.unresolved_links == 0
+    cache = CacheDir(tmp_path)
+    assert cache.file_for_page(PAGE_GUID) == tmp_path / "00000084.bin"
+
+
+def test_page_node_record_with_an_exact_size_is_the_newest_version(tmp_path):
+    make_cache_file(tmp_path / "p.bin")  # its newest page node's record size is not rounded to 8
+    ink = read_page(tmp_path / "p.bin")
+    assert ink.version == 2 and len(ink.strokes) == 9

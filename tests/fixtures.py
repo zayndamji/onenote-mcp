@@ -8,7 +8,7 @@ import struct
 import uuid
 from pathlib import Path
 
-from onenote_mcp.cache import (CACHED_TITLE, CREATED, HALF_INCH, INK_BOX, INKCOLOR, INKDIMENSIONS, INKPATH, INKWIDTH, JCID_PAGE,
+from onenote_mcp.cache import (CACHED_TITLE, CREATED, HALF_INCH, INK_BOX, INKCOLOR, INKDIMENSIONS, INKPATH, INKWIDTH, JCID_PAGE, PAGE_MARK,
                                 LAST_MODIFIED, OFFSET_HORIZ, OFFSET_VERT)
 from onenote_mcp.onestore import encode_ink_path
 
@@ -50,12 +50,21 @@ class Heap:
     def cid(self, n: int) -> int:
         return self.prefix << 8 | n
 
-    def add(self, n: int | None, jcid: int, body: bytes) -> int:
+    def add(self, n: int | None, jcid: int, body: bytes, header: bool = True, exact_size: bool = False) -> int:
+        """Appends an object behind a record header [size][JCID] (the size rounded up to 8, or
+        exact), or with header=False as a bare object that only the short index form finds, as
+        small pages store everything."""
         while len(self.b) % 8:
             self.b.append(0)
         size8 = (len(body) + 7) & ~7
+        if not header:
+            assert n is not None and len(body) <= 1016
+            off = len(self.b)
+            self.b += body + b"\x00" * (size8 - len(body))
+            self.pairs.append((self.cid(n), (off // 8) << 15 | (size8 // 8) << 8 | 0x2C))
+            return off
         rec = len(self.b)
-        self.b += struct.pack("<II", size8, jcid) + body + b"\x00" * (size8 - len(body))
+        self.b += struct.pack("<II", len(body) if exact_size else size8, jcid) + body + b"\x00" * (size8 - len(body))
         off = rec + 8
         if n is not None:
             if len(body) > 1016:
@@ -144,13 +153,30 @@ def make_cache_file(path: Path) -> None:
                            [(ELEMENT_CHILDREN, 9), (LAST_MODIFIED, 2), (CREATED, 500)]))  # new outline
     h.add(None, JCID_PAGE, obj([h.cid(40)], [(ELEMENT_CHILDREN, 1), (LAST_MODIFIED, 1000), (BLOB, b"p" * 1100)]))
     h.noise(bytes(range(256)) * 3)  # stale bytes between records
-    h.add(None, JCID_PAGE, obj([h.cid(41)], [(ELEMENT_CHILDREN, 1), (LAST_MODIFIED, 2000), (BLOB, b"q" * 1100)]))
+    # the newest page node's record gives its size exactly, not rounded up to 8 (body 1131 bytes)
+    h.add(None, JCID_PAGE, obj([h.cid(41)], [(ELEMENT_CHILDREN, 1), (LAST_MODIFIED, 2000), (BLOB, b"q" * 1101)]),
+          exact_size=True)
     title = obj([], [(CACHED_TITLE, "Fixture page".encode("utf-16-le") + b"\x00\x00"), (LAST_MODIFIED, 3)])
     title_off = h.add(50, 0x60030, title)
     h.alias(37, title_off, len(title))  # stale entry: newer than the real container 37, but owned by 50
     h.add(12, 0x20047, obj([h.cid(2)], [(INKPATH, stroke_path([(3000, 90_000_000), (3500, 3600)])), (STROKE_PROPS, None)]))  # damaged copy
     h.add(35, 0x60014, obj([h.cid(25)], moved + offset(0, 0)))  # the copy from before the move, stored later
     h.add(15, 0x20047, obj([h.cid(1)], [(INKPATH, stroke_path([(2000, 2_000_000), (2100, 20100)])), (STROKE_PROPS, None)]))  # damaged, outside box
+    path.write_bytes(h.finish())
+
+
+def make_small_page_file(path: Path, guid: str = PAGE_GUID) -> None:
+    """A small page: every object, the page node included, is bare (no record headers) and
+    found only through the short index form; the page node is known by PAGE_MARK."""
+    g = uuid.UUID(guid).bytes_le
+    h = Heap(int.from_bytes(g[:3], "little"))
+    h.noise(struct.pack("<II", 0x20, 16) + g)
+    h.add(1, 0x120048, obj([], [(INKWIDTH, f32bits(75.0))]), header=False)
+    h.add(10, 0x20047, obj([h.cid(1)], [(INKPATH, stroke_path([(1500, 1500), (2500, 1700)])), (STROKE_PROPS, None)]), header=False)
+    h.add(20, 0x2003B, obj([h.cid(10)], [(INKSTROKES, 1)]), header=False)
+    h.add(30, 0x60014, obj([h.cid(20)], [(INKDATA, None), (LAST_MODIFIED, 700)]), header=False)
+    h.add(40, 0x6000C, obj([h.cid(30)], [(ELEMENT_CHILDREN, 1), (LAST_MODIFIED, 700)]), header=False)
+    h.add(60, JCID_PAGE, obj([h.cid(40)], [(ELEMENT_CHILDREN, 1), (PAGE_MARK, 0), (LAST_MODIFIED, 800)]), header=False)
     path.write_bytes(h.finish())
 
 

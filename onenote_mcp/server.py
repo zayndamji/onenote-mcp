@@ -23,7 +23,8 @@ Typical flow: list_sections, list_pages, recent_pages or search to find a page I
 to see the whole page small; then get_page_image (part 1, 2, ...) to read it.
 current_page shows what the user is writing right now. To read small writing, call get_page_region
 with a rectangle in pixels of the zoom 1 part image, and a zoom for its quality.
-If a result starts with a NOTICE FOR CLAUDE, relay it to the user."""
+If a result starts with a NOTICE FOR CLAUDE, relay it to the user. If an image result has
+behind_latest_edit, the image may lack the page's latest edit: tell the user, as it says."""
 
 mcp = MCPServer("onenote", instructions=INSTRUCTIONS)
 _cache: CacheDir | None = None
@@ -230,8 +231,45 @@ def _ink_or_message(f: Path | None, meta: dict):
     return ink, None
 
 
-def _common_meta(ink, meta: dict) -> dict:
-    meta = {**meta, "version_time": _iso(ink.version_time), "strokes": len(ink.strokes)}
+BEHIND_SLACK = 60  # s; the index is often stamped a second or so after the cache's version
+
+
+def _span(secs: float) -> str:
+    mins = int(secs // 60)
+    if mins < 60:
+        return f"{mins} min"
+    h, m = divmod(mins, 60)
+    return f"{h} h {m} min" if h < 48 else f"{h // 24} days"
+
+
+def _drawn_time(ink):
+    """When what the image shows was last changed: its newest object, not the page node, which
+    OneNote does not restamp on every edit."""
+    return ink.last_edit or ink.version_time
+
+
+def _behind(page: Page | None, ink) -> str | None:
+    """A warning when the search index records a newer edit than anything the image is drawn
+    from. Either OneNote's cache on this Mac lacks the edit (it updates a page's cache when the
+    page is opened on this Mac, so edits from another device can be missing), or the edit is in
+    the cache in a form the server cannot read."""
+    drawn = _drawn_time(ink)
+    if not (page and page.last_modified and drawn):
+        return None
+    gap = (page.last_modified - drawn).total_seconds()
+    if gap <= BEHIND_SLACK:
+        return None
+    return (f"This image may be missing the latest edit: the search index records an edit at "
+            f"{_iso(page.last_modified)}, {_span(gap)} after the newest part of this page that could be "
+            f"read from OneNote's cache ({_iso(drawn)}). Either the cache on this Mac does not have that "
+            f"edit yet (OneNote updates it when the page is opened in OneNote on this Mac), or the server "
+            f"could not read it. Tell the user.")
+
+
+def _common_meta(ink, meta: dict, page: Page | None = None) -> dict:
+    meta = {**meta, "version_time": _iso(_drawn_time(ink)), "strokes": len(ink.strokes)}
+    if behind := _behind(page, ink):
+        meta["behind_latest_edit"] = behind
     missing = ink.unresolved_links + ink.misplaced_strokes
     if missing:
         meta["warning"] = f"{missing} pieces of this page could not be read from the cache; some ink may be missing."
@@ -240,7 +278,8 @@ def _common_meta(ink, meta: dict) -> dict:
     return meta
 
 
-def _image_result(ink, page_meta: dict, part: int, zoom: float = 1.0, last_part: int = 0) -> list:
+def _image_result(ink, page_meta: dict, part: int, zoom: float = 1.0, last_part: int = 0,
+                  page: Page | None = None) -> list:
     header = Header(page_meta.get("title") or ink.title, ink.created)
     g = _geometry(zoom)
     *_, width, height, parts = layout(ink.strokes, g["px_per_inch"], g["part_height"], g["margin"], header=header)
@@ -265,7 +304,7 @@ def _image_result(ink, page_meta: dict, part: int, zoom: float = 1.0, last_part:
                      "(see get_page_text). Each part is a letter-size slice, top to bottom."}
     if last_part > parts:
         meta["note"] += f" Part {parts} is the last part."
-    out = [_common_meta(ink, meta)]
+    out = [_common_meta(ink, meta, page)]
     for k in range(part, last + 1):
         if last > part:
             out.append(f"Part {k} of {parts}:")
@@ -284,14 +323,16 @@ def get_page_image(page_id: str, part: int = 1, zoom: float = 1.0, last_part: in
     At zoom 1 (100 px per inch) a part is 1100 px tall and at least 850 px wide, wider when ink
     runs past the page's right edge. zoom (1 to 3) sharpens small writing: 1.4 is about the
     largest image Claude sees at full size, and each step up costs more image tokens; for small
-    writing, get_page_region is cheaper."""
+    writing, get_page_region is cheaper. version_time is when what the images show was last
+    changed. If the result has behind_latest_edit, the search index records a later edit that
+    the images may lack."""
     _check_zoom(zoom)
     page = _find_page(page_id)
     f = _cachedir().file_for_page(page.id)
     ink, message = _ink_or_message(f, _page_info(page))
     if message:
         return message
-    return _image_result(ink, _page_info(page), part, zoom, last_part)
+    return _image_result(ink, _page_info(page), part, zoom, last_part, page)
 
 
 OVERVIEW_MAX_SIDE = 1568  # px; about the largest image Claude sees without shrinking it
@@ -348,7 +389,7 @@ def get_page_overview(page_id: str) -> list:
         positions[k] = [x, y]
     buf = io.BytesIO()
     sheet.save(buf, "PNG", optimize=True)
-    meta = _common_meta(ink, {**info, "parts": parts, "image_size": [W, H], "columns": cols,
+    meta = _common_meta(ink, page=page, meta={**info, "parts": parts, "image_size": [W, H], "columns": cols,
                               "scale": round(s, 4),
                               "part_positions": {str(k): v for k, v in positions.items()},
                               "region_coordinates": f"Each part's top-left corner is at part_positions[part] in this image. "
@@ -400,7 +441,7 @@ def get_page_region(page_id: str, part: int, x1: float, y1: float, x2: float, y2
             "region": {"x1": cx1, "y1": cy1, "x2": cx2, "y2": cy2}, "zoom": zoom, "image_size": [w, h],
             "note": f"Pixels of part {part}'s zoom 1 image, shown {zoom:g} times larger."
                     + (" The rectangle was trimmed to the page." if (cx1, cy1, cx2, cy2) != (x1, y1, x2, y2) else "")}
-    return _with_notice(_common_meta(ink, meta), Image(data=png, format="png"))
+    return _with_notice(_common_meta(ink, meta, page), Image(data=png, format="png"))
 
 
 @mcp.tool(structured_output=False)
@@ -425,7 +466,7 @@ def current_page(part: int = 0, zoom: float = 1.0) -> list:
         g = _geometry(zoom)
         part = layout(ink.strokes, g["px_per_inch"], g["part_height"], g["margin"],
                       header=Header(meta.get("title") or ink.title, ink.created))[-1]
-    return _image_result(ink, meta, part, zoom)
+    return _image_result(ink, meta, part, zoom, page=page)
 
 
 def main() -> None:

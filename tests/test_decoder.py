@@ -5,7 +5,7 @@ import pytest
 from onenote_mcp.cache import CacheDir, read_page
 from onenote_mcp.onestore import Bad, decode_ink_path, encode_ink_path, parse_object
 
-from .fixtures import PAGE_GUID, make_cache_file, obj
+from .fixtures import ELEMENT_CHILDREN, PAGE_GUID, make_cache_file, obj
 
 
 def test_ink_path_round_trip():
@@ -104,3 +104,18 @@ def test_page_date_is_the_earliest_creation_time(tmp_path):
     f = tmp_path / "00000010.bin"
     make_cache_file(f)
     assert read_page(f).created == datetime(1980, 1, 1, 0, 6, 40, tzinfo=timezone.utc)  # 400 s
+
+
+def test_objects_with_many_references_parse():
+    # a long page's node has one reference per ink container, past 5,000
+    ob = parse_object(obj(list(range(6000)), [(ELEMENT_CHILDREN, 6000)]), 0)
+    assert len(ob.oids) == 6000 and ob.oids[-1] == 5999
+    with pytest.raises(Bad):
+        parse_object(obj(list(range(6000)), [(ELEMENT_CHILDREN, 5999)]), 0)  # counts must still match
+
+
+def test_last_edit_is_the_newest_drawn_object(tmp_path):
+    make_cache_file(tmp_path / "p.bin")
+    ink = read_page(tmp_path / "p.bin")
+    assert ink.version_time == datetime(1980, 1, 1, 0, 33, 20, tzinfo=timezone.utc)  # page node: 2000 s
+    assert ink.last_edit == datetime(1980, 1, 1, 0, 43, 20, tzinfo=timezone.utc)  # container 36: 2600 s

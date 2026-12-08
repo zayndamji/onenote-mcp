@@ -63,6 +63,8 @@ It reads the files the OneNote for Mac app keeps on disk, read-only, and draws h
 
 Search also matches OneNote's handwriting recognition, which helps find pages but is often wrong, especially for maths. Handwriting is never turned into page text: the AI reads it from the page images.
 
+If the search index records a later edit than anything the page cache gives, image results say so, since the image may lack that edit. Edits made on another device reach the Mac's cache when you open the page in OneNote on the Mac.
+
 ## Development
 
 | Command | What it does |

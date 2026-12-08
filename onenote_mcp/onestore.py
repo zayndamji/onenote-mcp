@@ -15,6 +15,10 @@ from dataclasses import dataclass, field
 
 VALID_TYPES = {0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8, 0x9, 0xA, 0xB, 0xC, 0xD, 0x10, 0x11}
 MAX_DEPTH = 8
+# Most references one object may hold. A page node has one per ink container, so a long page
+# can pass 5,000; the header allows 16 million, but a false hit that
+# large would be slow to read.
+MAX_REFS = 1_000_000
 
 
 class Bad(ValueError):
@@ -120,29 +124,31 @@ def parse_object(b: bytes, o: int) -> Obj:
     in the header match the references the property set uses, which rules out most false hits."""
     h = _u32(b, o)
     count = h & 0xFFFFFF
-    if (h >> 24) & 0x3F or count > 5000:
+    if (h >> 24) & 0x3F or count > MAX_REFS:
         raise Bad("object header")
     ext, no_osid = (h >> 30) & 1, h >> 31
     p = o + 4
-    oids = [_u32(b, p + 4 * i) for i in range(count)]
+    if p + 4 * count > len(b):
+        raise Bad("end of data")
+    refs = p  # read once the rest checks out: most false hits fail below
     p += 4 * count
     n_osid = n_ctx = 0
     if not no_osid:
         h2 = _u32(b, p)
         n_osid = h2 & 0xFFFFFF
-        if (h2 >> 24) & 0x3F or n_osid > 5000:
+        if (h2 >> 24) & 0x3F or n_osid > MAX_REFS:
             raise Bad("object space ID header")
         p += 4 + 4 * n_osid
     if ext:
         h3 = _u32(b, p)
         n_ctx = h3 & 0xFFFFFF
-        if (h3 >> 24) & 0x3F or n_ctx > 5000:
+        if (h3 >> 24) & 0x3F or n_ctx > MAX_REFS:
             raise Bad("context ID header")
         p += 4 + 4 * n_ctx
     props, end, a, c, d = parse_propset(b, p)
-    if a != len(oids) or c != n_osid or d != n_ctx:
+    if a != count or c != n_osid or d != n_ctx:
         raise Bad("reference count mismatch")
-    return Obj(off=o, end=end, oids=oids, props=props)
+    return Obj(off=o, end=end, oids=list(struct.unpack_from(f"<{count}I", b, refs)), props=props)
 
 
 def decode_uints(data: bytes) -> list[int]:

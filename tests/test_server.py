@@ -212,3 +212,24 @@ def test_region_crosses_parts_and_is_checked(snap):
                           ((9, 0, 0, 10, 10), "Part 9 does not exist")]:
         with pytest.raises(ToolError, match=message):
             server.get_page_region(PAGE_GUID, *args)
+
+def test_warns_when_the_index_has_a_later_edit_than_the_image(snap):
+    beat(snap)
+    # the fixture's index says 2023; the cache's newest version is 2000 s after 1980
+    meta = server.get_page_image(PAGE_GUID)[0]
+    behind = meta["behind_latest_edit"]
+    assert behind.startswith("This image may be missing the latest edit: the search index records an edit at ")
+    assert "days after the newest part" in behind and "opened in OneNote on this Mac" in behind
+    assert "behind_latest_edit" in server.get_page_overview(PAGE_GUID)[0]
+    assert "behind_latest_edit" in server.get_page_region(PAGE_GUID, 1, 0, 0, 100, 100)[0]
+    # a few seconds' lag between the cache and the index is normal
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from onenote_mcp.searchindex import Page
+    v = datetime(2026, 12, 7, 20, 0, tzinfo=timezone.utc)
+    ink = SimpleNamespace(version_time=v - timedelta(days=2), last_edit=v)  # the page node is older
+    page = lambda later: Page("X", "t", "s", "n", v + timedelta(seconds=later), snap, 1)
+    assert server._behind(page(30), ink) is None and server._behind(page(-600), ink) is None
+    assert ", 5 min after the newest part" in server._behind(page(300), ink)
+    assert ", 3 h 20 min after" in server._behind(page(12_000), ink)
+    assert server._behind(None, ink) is None

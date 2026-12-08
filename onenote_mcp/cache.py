@@ -63,6 +63,10 @@ class PageInk:
     unresolved_links: int
     misplaced_strokes: int = 0  # strokes whose every copy lies outside their container's ink box
     created: datetime | None = None  # the page date OneNote shows under the title
+    # When what is drawn was last changed: the newest LastModifiedTime of the objects the page is
+    # drawn from. OneNote does not restamp the page node on every edit, so version_time (the
+    # page node's) can be hours or days older than this.
+    last_edit: datetime | None = None
 
 
 def _record_jcid(b: bytes, ob: Obj) -> int | None:
@@ -195,7 +199,8 @@ def _box(ob: Obj) -> tuple[float, float, float, float] | None | bool:
 def _newest_first(offs: set[int], parsed: dict[int, Obj], latest: int, claims: dict[int, int]) -> list[Obj]:
     """An ID's copies, best first. The index keeps stale entries whose slot now holds another
     object, so copies no other ID points at come first. Then newest by LastModifiedTime when it
-    is plausible. Moving ink does not change LastModifiedTime, so among equally new copies a moved
+    is plausible (up to a day after latest, the time the file was written; an object's time can
+    be days after the page node's, which OneNote does not restamp on every edit). Moving ink does not change LastModifiedTime, so among equally new copies a moved
     one (nonzero OffsetFromParent) beats one that was not moved. Then highest offset (heap slots
     are reused, so offset alone is not age)."""
     def key(off: int) -> tuple[bool, int, bool, int]:
@@ -268,7 +273,9 @@ def read_page(path: Path) -> PageInk:
     if not pages:
         return PageInk(path.name, None, None, [], 0)
     page = max(pages, key=lambda o: (o.props.get(LAST_MODIFIED, 0), len(o.oids)))
-    latest = page.props.get(LAST_MODIFIED, 0)
+    # Objects can be days newer than the page node, but not newer than the file (a day's slack
+    # for device clocks): later times are damage.
+    latest = max(page.props.get(LAST_MODIFIED, 0), int(path.stat().st_mtime - EPOCH_1980.timestamp()))
     claims: dict[int, int] = {}
     for offs in index.values():
         for o in offs:
@@ -280,6 +287,7 @@ def read_page(path: Path) -> PageInk:
     strokes: list[Stroke] = []
     unresolved = misplaced = 0
     created: list[int] = []
+    edits: list[int] = [page.props.get(LAST_MODIFIED, 0)]
     while stack:
         i, dx, dy, box = stack.pop()
         if i in seen:
@@ -309,6 +317,9 @@ def read_page(path: Path) -> PageInk:
         c_ = ob.props.get(CREATED)
         if isinstance(c_, int) and 0 < c_ <= latest + DAY:
             created.append(c_)
+        t = ob.props.get(LAST_MODIFIED)
+        if isinstance(t, int) and 0 < t <= latest + DAY:
+            edits.append(t)
         ox, oy = _offset(ob)
         own = _box(ob)
         if own is None and any(k in ob.props for k in INK_BOX):
@@ -324,7 +335,7 @@ def read_page(path: Path) -> PageInk:
             break
     when = _when(page.props.get(LAST_MODIFIED))
     born = EPOCH_1980 + timedelta(seconds=min(created)) if created else None
-    return PageInk(path.name, title, when, strokes, unresolved, misplaced, born)
+    return PageInk(path.name, title, when, strokes, unresolved, misplaced, born, _when(max(edits)))
 
 
 def _when(lmt) -> datetime | None:

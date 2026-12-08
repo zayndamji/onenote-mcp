@@ -132,7 +132,8 @@ def make_cache_file(path: Path) -> None:
         h.add(c, 0x60014, obj([h.cid(d)], [(INKDATA, None), (LAST_MODIFIED, 1)] + created))
     moved = [(INKDATA, None), (LAST_MODIFIED, 5), (CREATED, 400)] + ink_box(2000, 20000, 100, 100)  # earliest: the page date
     h.add(35, 0x60014, obj([h.cid(25)], moved + offset(2540, 1270)))                            # moved 2.54 cm, 1.27 cm
-    h.add(36, 0x60014, obj([h.cid(26)], [(INKDATA, None), (LAST_MODIFIED, 6)] + ink_box(74, 74, 101, 51) + offset(12700, 25400)))
+    # edited after the newest page node (OneNote does not restamp it on every edit): the page's last edit
+    h.add(36, 0x60014, obj([h.cid(26)], [(INKDATA, None), (LAST_MODIFIED, 2600)] + ink_box(74, 74, 101, 51) + offset(12700, 25400)))
     real37 = obj([h.cid(27)], [(INKDATA, None), (LAST_MODIFIED, 1)] + ink_box(9000, 9000, 100, 50))
     h.add(37, 0x60014, real37)
     h.add(38, 0x60014, obj([h.cid(28)], [(INKDATA, None), (LAST_MODIFIED, 1)] + ink_box(0, 0, 0, 0)))

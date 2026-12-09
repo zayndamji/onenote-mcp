@@ -50,6 +50,19 @@ It reads the files the OneNote for Mac app keeps on disk, read-only, and draws h
 | --- | --- |
 | `--once` | Copy one time and exit |
 | `--max-per-minute N` | Copy at most N times a minute while running (1 to 60, default 12: every 5 seconds) |
+| `--verbose` | Print a line for every copy |
+
+The copier prints one line per event, and in a terminal a status line at the bottom shows the latest copy:
+
+```text
+onenote-copier  every 5 s → ~/Library/Application Support/OneNote MCP/snapshot  (Ctrl+C stops)
+10:00:02  ready    2 databases + 120 files · 90 MB checked · 0 B written · 0.6 s
+10:14:30  writing  10:00:07–10:13:30 · 40 copies · 600 MB checked · 1.2 MB written
+10:30:12  stopped  Ctrl+C · ran 30 min · 42 copies · 1.3 MB written
+✓ up to date  last change 10:13:30 (16 min ago)  ·  this run: 42 copies, 1.3 MB written
+```
+
+"checked" is what it read and compared, "written" what reached the disk. A `writing` line sums up each burst of edits once a minute passes without changes. Errors print once, with repeats counted.
 
 ## Using it
 

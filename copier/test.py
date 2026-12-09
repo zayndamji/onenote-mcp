@@ -8,6 +8,7 @@ so the real binary and OneNote's files are never touched.
 
 import os
 import json
+import re
 import signal
 import sqlite3
 import subprocess
@@ -76,7 +77,10 @@ def main():
     # Once: copies, includes WAL rows, leaves a plain single-file database.
     out = subprocess.run([str(exe), "--once"], env=env, capture_output=True, text=True, timeout=30)
     assert out.returncode == 0, out.stderr
-    assert "own permission" in out.stdout, out.stdout
+    assert out.stdout.startswith("onenote-copier  every 5 s → "), out.stdout
+    assert re.search(r"\n\d\d:\d\d:\d\d  copied ", out.stdout), out.stdout
+    assert "warning" not in out.stderr, out.stderr  # macOS checks the copier's own permission
+    assert " copied   1 database + 4 files · " in out.stdout, out.stdout
     assert rows(copy, "SELECT Text FROM PageElements") == [("hello from the fixture",)]
     assert rows(copy, "PRAGMA journal_mode") == [("delete",)]
     assert not (dest / f"{rel}-wal").exists() and not (dest / f"{rel}.partial").exists()
@@ -92,7 +96,7 @@ def main():
     # Loop: copies at start, picks up a change, then stops cleanly on Ctrl+C sent to the parent.
     copy.unlink()
     (dest / "stopped.json").write_text('{"signal": "SIGINT", "time": "old"}')  # from an earlier run
-    proc = subprocess.Popen([str(exe), "--max-per-minute", "60"], env=env,
+    proc = subprocess.Popen([str(exe), "--max-per-minute", "60", "--verbose"], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         assert wait_for(copy.exists), "first copy not made"
@@ -118,13 +122,14 @@ def main():
         if proc.poll() is None:
             proc.kill()
     assert proc.returncode == 0, (proc.returncode, stderr)
-    assert "stopped" in stdout, stdout
+    assert " stopped  Ctrl+C · ran " in stdout, stdout
     assert not (dest / "heartbeat.json").exists(), "heartbeat left behind after stopping"
     stop = json.loads((dest / "stopped.json").read_text())
     assert stop["signal"] == "SIGINT" and stop["time"], stop
-    assert stdout.count("checked 1 database") >= 2, stdout
-    assert "checked 1 cache file (1 MB), wrote 66 KB (only the changed blocks)" in stdout, stdout  # one 64 KB block
-    assert "wrote nothing (no blocks changed)" in out_once_again, out_once_again
+    assert " ready    1 database" in stdout and stdout.count(" copy     1 database") >= 1, stdout
+    assert " copy     1 file · 1 MB checked · 66 KB written · " in stdout, stdout  # one 64 KB block
+    assert "· 0 B written ·" in out_once_again, out_once_again
+    assert "\x1b" not in stdout, "no live status line when output is not a terminal"
 
     # Missing source folder: clear message, exit 1.
     out = subprocess.run([str(exe), "--once"], capture_output=True, text=True, timeout=30,

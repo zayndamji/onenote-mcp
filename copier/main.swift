@@ -7,7 +7,7 @@
 // permission instead of the terminal's that started it.
 //
 // The source and destination are fixed in the code. The only options are
-// --once and --max-per-minute N.
+// --once, --max-per-minute N and --verbose.
 
 import Darwin
 import Foundation
@@ -41,6 +41,7 @@ let childMarker = "ONENOTE_COPIER_DISCLAIMED"
 struct Options {
     var once = false
     var maxPerMinute = 12  // every 5 s
+    var verbose = false
 }
 
 func parseOptions() -> Options {
@@ -50,6 +51,8 @@ func parseOptions() -> Options {
         switch arg {
         case "--once":
             opts.once = true
+        case "-v", "--verbose":
+            opts.verbose = true
         case "--max-per-minute":
             guard let value = args.popFirst(), let n = Int(value), (1...60).contains(n) else {
                 fputs("error: --max-per-minute takes a whole number from 1 to 60\n", stderr)
@@ -58,12 +61,18 @@ func parseOptions() -> Options {
             opts.maxPerMinute = n
         case "-h", "--help":
             print("""
-            usage: onenote-copier [--once] [--max-per-minute N]
+            usage: onenote-copier [--once] [--max-per-minute N] [--verbose]
 
-            Copies OneNote's search index databases to
+            Copies OneNote's search index and page cache to
               \(destRoot)
-            and keeps them updated when OneNote changes them, at most N times a
-            minute (default 12, every 5 s). --once copies one time and exits. Ctrl+C stops.
+            and keeps the copy updated when OneNote changes them, at most N times a
+            minute (default 12, every 5 s), writing only the blocks that changed.
+            --once copies one time and exits. --verbose prints a line for every copy.
+            Ctrl+C stops.
+
+            Output: one line per event (ready, writing, error, stopped). In a terminal a
+            status line at the bottom shows the latest copy. "checked" is what was read
+            and compared, "written" what reached the disk.
             """)
             exit(0)
         default:
@@ -72,6 +81,86 @@ func parseOptions() -> Options {
         }
     }
     return opts
+}
+
+// MARK: - Log: one line per event, and on a terminal one live status line under them
+
+let isTTY = isatty(STDOUT_FILENO) != 0
+nonisolated(unsafe) var liveText = ""
+nonisolated(unsafe) var lastError = ""
+nonisolated(unsafe) var errorRepeats = 0
+
+func hhmmss(_ d: Date = Date()) -> String {
+    let f = DateFormatter()
+    f.dateFormat = "HH:mm:ss"
+    return f.string(from: d)
+}
+
+func size(_ bytes: Int64) -> String {
+    bytes == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+}
+
+func span(_ seconds: TimeInterval) -> String {
+    if seconds < 1 { return "\(Int((seconds * 1000).rounded())) ms" }
+    if seconds < 10 {
+        let t = String(format: "%.1f", seconds)
+        return (t.hasSuffix(".0") ? String(t.dropLast(2)) : t) + " s"
+    }
+    let s = Int(seconds.rounded())
+    if s < 60 { return "\(s) s" }
+    if s < 3600 { return "\(s / 60) min" }
+    return "\(s / 3600) h \(s % 3600 / 60) min"
+}
+
+func plural(_ n: Int, _ one: String, _ many: String? = nil) -> String { "\(n) \(n == 1 ? one : many ?? one + "s")" }
+
+func terminalWidth() -> Int {
+    var w = winsize()
+    return ioctl(STDOUT_FILENO, TIOCGWINSZ, &w) == 0 && w.ws_col > 0 ? Int(w.ws_col) : 100
+}
+
+func clearLive() {
+    if isTTY && !liveText.isEmpty { fputs("\r\u{1B}[2K", stdout) }
+}
+
+func drawLive() {
+    guard isTTY, !liveText.isEmpty else { return }
+    let text = String(liveText.prefix(max(10, terminalWidth() - 1)))  // one row, so \r can redraw it
+    fputs("\r\u{1B}[2K\u{1B}[2m\(text)\u{1B}[0m", stdout)
+    fflush(stdout)
+}
+
+// The live status line (terminal only): replaced in place, never scrolls.
+func live(_ text: String) {
+    liveText = text
+    drawLive()
+}
+
+// "10:00:02  label    text" on a line of its own, above the live line. Errors go to stderr.
+func event(_ label: String, _ text: String, error: Bool = false) {
+    clearLive()
+    let line = "\(hhmmss())  \(label.padding(toLength: 8, withPad: " ", startingAt: 0)) \(text)\n"
+    fputs(line, error ? stderr : stdout)
+    fflush(error ? stderr : stdout)
+    drawLive()
+}
+
+// An error, printed once; repeats of the same error are counted and reported when it changes.
+func errorEvent(_ text: String) {
+    if text == lastError {
+        errorRepeats += 1
+        return
+    }
+    flushErrorRepeats()
+    lastError = text
+    event("error", text, error: true)
+}
+
+func flushErrorRepeats() {
+    if errorRepeats > 0 {
+        event("error", "(the same error \(plural(errorRepeats, "more time")))", error: true)
+        errorRepeats = 0
+    }
 }
 
 // MARK: - Responsibility (which process macOS privacy checks apply to)
@@ -220,11 +309,6 @@ struct CacheCopy {
 
 // MARK: - Writing only what changed
 
-// "wrote 192 KB (only the changed blocks)", or "wrote nothing (no blocks changed)".
-func wroteText(_ bytes: Int64) -> String {
-    bytes == 0 ? "wrote nothing (no blocks changed)"
-        : "wrote \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) (only the changed blocks)"
-}
 
 let blockSize = 65_536
 
@@ -287,7 +371,7 @@ func syncCache(_ files: [String], done: inout [String: String]) -> CacheCopy {
                     ok = true
                     result.bytes += Int64(data.count)
                 } catch {
-                    fputs("\(timestamp()) error: can't write the copy of \(rel): \(error.localizedDescription)\n", stderr)
+                    errorEvent("can't write the copy of \(rel): \(error.localizedDescription)")
                 }
                 break
             }
@@ -311,8 +395,18 @@ func syncCache(_ files: [String], done: inout [String: String]) -> CacheCopy {
 
 // MARK: - Heartbeat, so the MCP server knows the copier is running
 
-func writeHeartbeat(maxPerMinute: Int) {
-    let beat: [String: Any] = ["pid": Int(getpid()), "time": iso.string(from: Date()), "maxPerMinute": maxPerMinute]
+// What this run has done, for the log and the heartbeat.
+struct Totals {
+    var copies = 0          // passes that found changes
+    var checked: Int64 = 0  // bytes read and compared
+    var written: Int64 = 0  // bytes written (changed blocks only)
+    var retries = 0         // files that changed while being read, retried on the next pass
+}
+
+func writeHeartbeat(maxPerMinute: Int, run: Totals = Totals(), lastChange: Date? = nil) {
+    var beat: [String: Any] = ["pid": Int(getpid()), "time": iso.string(from: Date()), "maxPerMinute": maxPerMinute,
+                               "copies": run.copies, "bytesChecked": run.checked, "bytesWritten": run.written]
+    if let lastChange { beat["lastChange"] = iso.string(from: lastChange) }
     if let data = try? JSONSerialization.data(withJSONObject: beat, options: [.sortedKeys]) {
         try? FileManager.default.createDirectory(atPath: destRoot, withIntermediateDirectories: true)
         try? data.write(to: URL(fileURLWithPath: destRoot + "/heartbeat.json"), options: .atomic)
@@ -448,14 +542,9 @@ func writeManifest(_ results: [CopyResult], copiedAt: Date) throws {
     try data.write(to: URL(fileURLWithPath: destRoot + "/manifest.json"), options: .atomic)
 }
 
-func timestamp() -> String {
-    let f = DateFormatter()
-    f.dateFormat = "HH:mm:ss"
-    return "[\(f.string(from: Date()))]"
-}
 
-// Copies every database. Returns true when all of them copied.
-func copyAll(_ databases: [String]) -> Bool {
+// Copies every database: (all copied, databases copied, bytes checked, bytes written).
+func copyAll(_ databases: [String]) -> (ok: Bool, count: Int, checked: Int64, written: Int64) {
     let start = Date()
     var results: [CopyResult] = []
     var ok = true
@@ -463,25 +552,20 @@ func copyAll(_ databases: [String]) -> Bool {
         do {
             results.append(try copyDatabase(rel))
         } catch let failure as CopyFailure {
-            fputs("\(timestamp()) error: \(failure.message)\n", stderr)
+            errorEvent(failure.message)
             ok = false
         } catch {
-            fputs("\(timestamp()) error: \(rel): \(error.localizedDescription)\n", stderr)
+            errorEvent("\(rel): \(error.localizedDescription)")
             ok = false
         }
     }
     if !results.isEmpty {
         do { try writeManifest(results, copiedAt: start) } catch {
-            fputs("\(timestamp()) error: can't write manifest.json: \(error.localizedDescription)\n", stderr)
+            errorEvent("can't write manifest.json: \(error.localizedDescription)")
             ok = false
         }
-        let bytes = results.reduce(Int64(0)) { $0 + $1.bytes }
-        let written = results.reduce(Int64(0)) { $0 + $1.written }
-        let ms = Int(Date().timeIntervalSince(start) * 1000)
-        let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-        print("\(timestamp()) checked \(results.count) database\(results.count == 1 ? "" : "s") (\(size)), \(wroteText(written)), \(ms) ms")
     }
-    return ok
+    return (ok, results.count, results.reduce(0) { $0 + $1.bytes }, results.reduce(0) { $0 + $1.written })
 }
 
 // MARK: - Main
@@ -505,19 +589,19 @@ func explain(_ problem: SourceProblem) {
     }
 }
 
+let burstGap: TimeInterval = 60  // a minute without changes ends a burst of writing
+
 func run() -> Int32 {
     let opts = parseOptions()
     setvbuf(stdout, nil, _IOLBF, 0)
 
     let mine = getpid()
-    let responsible = responsiblePid(for: mine)
-    print("OneNote copier")
-    print("  from: \(sourceRoot)")
-    print("  to:   \(destRoot)")
-    if let responsible {
-        print(responsible == mine
-              ? "  macOS privacy checks use this program's own permission"
-              : "  warning: macOS privacy checks use process \(responsible)'s permission, not this program's")
+    let home = realHome()
+    let shown = destRoot.hasPrefix(home) ? "~" + destRoot.dropFirst(home.count) : destRoot
+    let every = 60.0 / Double(opts.maxPerMinute)
+    print("onenote-copier  every \(span(every)) → \(shown)" + (opts.once ? "" : "  (Ctrl+C stops)"))
+    if let responsible = responsiblePid(for: mine), responsible != mine {
+        event("warning", "macOS checks process \(responsible)'s privacy permission, not this program's", error: true)
     }
 
     if let problem = checkSourceReadable() {
@@ -526,15 +610,6 @@ func run() -> Int32 {
     }
 
     var cacheDone: [String: String] = [:]
-    func reportCache(_ r: CacheCopy) {
-        if r.copied > 0 {
-            let size = ByteCountFormatter.string(fromByteCount: r.bytes, countStyle: .file)
-            print("\(timestamp()) checked \(r.copied) cache file\(r.copied == 1 ? "" : "s") (\(size)), \(wroteText(r.written))")
-        }
-        if r.failed > 0 {
-            fputs("\(timestamp()) \(r.failed) cache file\(r.failed == 1 ? "" : "s") kept changing while being copied; will retry\n", stderr)
-        }
-    }
 
     if opts.once {
         let databases = findDatabases()
@@ -542,52 +617,112 @@ func run() -> Int32 {
             fputs("No FullTextSearchIndex databases found in OneNote's folder.\n", stderr)
             return 1
         }
-        let ok = copyAll(databases)
+        let start = Date()
+        let d = copyAll(databases)
         let r = syncCache(findCacheFiles(), done: &cacheDone)
-        reportCache(r)
-        return ok && r.failed == 0 ? 0 : 1
+        event("copied", "\(plural(d.count, "database")) + \(plural(r.copied, "file")) · \(size(d.checked + r.bytes)) checked · "
+              + "\(size(d.written + r.written)) written · \(span(Date().timeIntervalSince(start)))"
+              + (r.failed > 0 ? " · \(plural(r.failed, "file")) kept changing" : ""))
+        flushErrorRepeats()
+        return d.ok && r.failed == 0 ? 0 : 1
     }
 
-    let interval = 60.0 / Double(opts.maxPerMinute)
-    print("  copies when OneNote's files change, at most \(opts.maxPerMinute) times a minute. Ctrl+C stops.")
     for sig in [SIGINT, SIGTERM, SIGHUP] {
         signal(sig) { s in stopRequested = s }
     }
     unlink(destRoot + "/stopped.json")
 
+    let started = Date()
+    var run = Totals()
+    var burst: Totals? = nil  // the current burst of edits
+    var burstStart = Date(), lastChange: Date? = nil
     var lastSignature = ""
     var lastCopy = Date.distantPast
     var lastBeat = Date.distantPast
     var warnedEmpty = false
+    var ready = false
+
+    func endBurst() {
+        guard let b = burst, let last = lastChange else { return }
+        event("writing", "\(hhmmss(burstStart))–\(hhmmss(last)) · \(plural(b.copies, "copy", "copies")) · "
+              + "\(size(b.checked)) checked · \(size(b.written)) written"
+              + (b.retries > 0 ? " · \(plural(b.retries, "retry", "retries"))" : ""))
+        burst = nil
+    }
+
     while stopRequested == 0 {
         if Date().timeIntervalSince(lastBeat) >= 5 {
-            writeHeartbeat(maxPerMinute: opts.maxPerMinute)
+            writeHeartbeat(maxPerMinute: opts.maxPerMinute, run: run, lastChange: lastChange)
             lastBeat = Date()
         }
         let databases = findDatabases()
         let cacheFiles = findCacheFiles()
         if databases.isEmpty && cacheFiles.isEmpty {
             if !warnedEmpty {
-                print("\(timestamp()) no search index or cache files yet, waiting")
+                event("waiting", "no OneNote files yet")
                 warnedEmpty = true
             }
         } else {
             warnedEmpty = false
             let sig = signature(of: databases)
+            let dbChanged = sig != lastSignature
             let cacheChanged = cacheFiles.contains { cacheDone[$0] != fileStamp(sourceRoot + "/" + $0) }
                 || cacheDone.count != cacheFiles.count
-            if (sig != lastSignature || cacheChanged) && Date().timeIntervalSince(lastCopy) >= interval {
+            if (dbChanged || cacheChanged) && Date().timeIntervalSince(lastCopy) >= every {
                 lastCopy = Date()
-                if sig != lastSignature && copyAll(databases) { lastSignature = sig }
-                if cacheChanged { reportCache(syncCache(cacheFiles, done: &cacheDone)) }
+                var pass = Totals(copies: 1)
+                var dbs = 0, files = 0
+                if dbChanged {
+                    let d = copyAll(databases)
+                    if d.ok { lastSignature = sig }
+                    dbs = d.count; pass.checked += d.checked; pass.written += d.written
+                }
+                if cacheChanged {
+                    let r = syncCache(cacheFiles, done: &cacheDone)
+                    files = r.copied; pass.checked += r.bytes; pass.written += r.written; pass.retries = r.failed
+                }
+                let ms = Int(Date().timeIntervalSince(lastCopy) * 1000)
+                let what = [dbs > 0 ? plural(dbs, "database") : nil, files > 0 ? plural(files, "file") : nil]
+                    .compactMap { $0 }.joined(separator: " + ")
+                let summary = "\(what.isEmpty ? "nothing" : what) · \(size(pass.checked)) checked · \(size(pass.written)) written"
+                    + (pass.retries > 0 ? " · \(plural(pass.retries, "file")) changing, retrying" : "")
+                if !ready {
+                    ready = true
+                    event("ready", "\(summary) · \(span(Double(ms) / 1000))")
+                } else {
+                    if burst == nil { burst = Totals(); burstStart = lastCopy }
+                    burst!.copies += 1; burst!.checked += pass.checked; burst!.written += pass.written
+                    burst!.retries += pass.retries
+                    lastChange = lastCopy
+                    if opts.verbose { event("copy", "\(summary) · \(ms) ms") }
+                }
+                run.copies += 1; run.checked += pass.checked; run.written += pass.written; run.retries += pass.retries
+            }
+        }
+        if let last = lastChange, burst != nil, Date().timeIntervalSince(last) >= burstGap { endBurst() }
+        if isTTY {
+            let total = "this run: \(plural(run.copies, "copy", "copies")), \(size(run.written)) written"
+            if let last = lastChange {
+                let ago = Date().timeIntervalSince(last)
+                live(burst != nil && ago < Double(every) * 2 + 2
+                     ? "↻ copying  last \(hhmmss(last))  ·  \(total)"
+                     : "✓ up to date  last change \(hhmmss(last)) (\(span(ago)) ago)  ·  \(total)")
+            } else if ready {
+                live("✓ up to date  no changes yet  ·  \(total)")
             }
         }
         // Check for changes about once a second, and for Ctrl+C more often.
         for _ in 0..<4 where stopRequested == 0 { usleep(250_000) }
     }
+    endBurst()
+    flushErrorRepeats()
+    clearLive()
+    liveText = ""
     removeHeartbeat()
     writeStopRecord(signal: Int32(stopRequested))
-    print("\(timestamp()) stopped")
+    let why = [SIGINT: "Ctrl+C", SIGHUP: "Terminal closed", SIGTERM: "asked to quit"][Int32(stopRequested)] ?? "signal \(stopRequested)"
+    event("stopped", "\(why) · ran \(span(Date().timeIntervalSince(started))) · "
+          + "\(plural(run.copies, "copy", "copies")) · \(size(run.written)) written")
     return 0
 }
 

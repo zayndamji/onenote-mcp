@@ -127,7 +127,7 @@ def test_several_parts_in_one_call(snap):
     assert meta["parts_shown"] == [1, 2] and label1 == "Part 1 of 2:" and label2 == "Part 2 of 2:"
     assert isinstance(img1, Image) and isinstance(img2, Image) and set(meta["image_size"]) == {"1", "2"}
     meta, _, _, _, _ = server.get_page_image(PAGE_GUID, part=1, last_part=7)  # stops at the last part
-    assert "Part 2 is the last part" in meta["note"]
+    assert meta["parts_shown"] == [1, 2]  # stops at the last part
     with pytest.raises(ToolError, match="must be at or after part"):
         server.get_page_image(PAGE_GUID, part=2, last_part=1)
     server.MAX_PARTS_PER_CALL = 1
@@ -174,7 +174,7 @@ def test_zoom_sharpens_without_changing_parts(snap):
     beat(snap)
     meta1, img1 = server.get_page_image(PAGE_GUID, part=2)
     meta2, img2 = server.get_page_image(PAGE_GUID, part=2, zoom=1.5)
-    assert meta1["parts"] == meta2["parts"] == 2 and meta2["zoom"] == 1.5
+    assert meta1["parts"] == meta2["parts"] == 2 and meta2["options"]["zoom"] == 1.5
     from PIL import Image as PILImage
     import io
     w1, w2 = (PILImage.open(io.BytesIO(i.data)).size for i in (img1, img2))
@@ -189,7 +189,7 @@ def test_region_matches_the_part_image(snap):
     from PIL import Image as PILImage, ImageChops
     import io
     meta, img = server.get_page_image(PAGE_GUID, part=1)
-    assert "get_page_region takes x, y as pixels of a part's image at zoom 1" in meta["region_coordinates"]
+    assert meta["zoom1_size"] == [850, 1100]  # get_page_region's coordinate space
     full = PILImage.open(io.BytesIO(img.data)).convert("L")
     rmeta, rimg = server.get_page_region(100, 100, 160, 140, page_id=PAGE_GUID, part=1, zoom=1)
     region = PILImage.open(io.BytesIO(rimg.data)).convert("L")
@@ -206,7 +206,7 @@ def test_region_crosses_parts_and_is_checked(snap):
     beat(snap)
     meta, _ = server.get_page_region(0, 1050, 200, 1150, page_id=PAGE_GUID, part=1)  # runs into part 2
     assert meta["image_size"] == [400, 200]
-    assert "trimmed" in server.get_page_region(-50, 0, 100, 100, page_id=PAGE_GUID, part=1)[0]["note"]
+    assert "trimmed" in server.get_page_region(-50, 0, 100, 100, page_id=PAGE_GUID, part=1)[0]["trimmed"]
     for (part, *box, zoom), message in [((1, 100, 100, 50, 200, 2), "x2 > x1"), ((1, 5000, 0, 5100, 100, 2), "outside the page"),
                                         ((1, 0, 0, 850, 1100, 3), "at most"), ((1, 0, 0, 10, 10, 5), "zoom must be from 1 to 3"),
                                         ((9, 0, 0, 10, 10, 2), "Part 9 does not exist")]:
@@ -218,8 +218,8 @@ def test_warns_when_the_index_has_a_later_edit_than_the_image(snap):
     # the fixture's index says 2023; the cache's newest version is 2000 s after 1980
     meta = server.get_page_image(PAGE_GUID)[0]
     behind = meta["behind_latest_edit"]
-    assert behind.startswith("This image may be missing the latest edit: the search index records an edit at ")
-    assert "days after the newest part" in behind and "opened in OneNote on this Mac" in behind
+    assert behind.startswith("The search index records an edit at ")
+    assert "days after the newest ink here" in behind and "opened in OneNote here" in behind
     assert "behind_latest_edit" in server.get_page_overview(PAGE_GUID)[0]
     assert "behind_latest_edit" in server.get_page_region(0, 0, 100, 100, page_id=PAGE_GUID)[0]
     # a few seconds' lag between the cache and the index is normal
@@ -230,7 +230,7 @@ def test_warns_when_the_index_has_a_later_edit_than_the_image(snap):
     ink = SimpleNamespace(version_time=v - timedelta(days=2), last_edit=v)  # the page node is older
     page = lambda later: Page("X", "t", "s", "n", v + timedelta(seconds=later), snap, 1)
     assert server._behind(page(30), ink) is None and server._behind(page(-600), ink) is None
-    assert ", 5 min after the newest part" in server._behind(page(300), ink)
+    assert ", 5 min after the newest ink" in server._behind(page(300), ink)
     assert ", 3 h 20 min after" in server._behind(page(12_000), ink)
     assert server._behind(None, ink) is None
 
@@ -277,7 +277,7 @@ def test_versions_and_old_images(snap):
 def test_typed_text_is_flagged_on_images(snap):
     beat(snap)
     meta = server.get_page_image(PAGE_GUID)[0]
-    assert meta["typed_text"] == "This page also has 1 line of typed text that the images do not draw: call get_page_text."
+    assert meta["typed_text"] == "1 typed line not drawn: see get_page_text"
 
 
 def test_current_page_names_a_newer_page_not_in_the_cache(snap):
@@ -347,7 +347,7 @@ def test_wait_for_edits_returns_after_the_user_pauses(fast_watch):
     th.join()
     meta = out[0]
     assert "then paused for at least 0.5 s" in meta["result"] and meta["new_strokes"] == 1
-    assert meta["may_be_incomplete"].startswith("This may not show every edit.")
+    assert meta["may_be_incomplete"].startswith("may miss the newest strokes")
     assert isinstance(out[-1], Image)
     assert meta["waited_seconds"] < 10
 
@@ -430,7 +430,7 @@ def test_parts_count_from_the_end(snap):
 def test_drawing_options_apply_and_are_echoed(snap):
     beat(snap)
     meta, img = server.get_page_image(PAGE_GUID)
-    assert meta["options"] == {"zoom": 1.0, "version": 0, "look": {"header": True, "ink": "color", "pen_scale": 1.0}}
+    assert meta["options"] == {"zoom": 1.0, "version": 0, "header": True, "ink": "color", "pen_scale": 1.0}
     red = lambda im: sum(1 for r, g, b in im.get_flattened_data() if r - g > 40)  # the faint red stroke, antialiased
     assert red(_png(img)) > 0  # the red fixture stroke
     black = _png(server.get_page_image(PAGE_GUID, ink="black")[1])
@@ -595,3 +595,12 @@ def test_activity_across_pages(snap):
     assert out["count"] == 1 and out["pages"][0]["title"] == "Fixture page" and out["strokes"] == 9
     assert list(out["by_day"]) and server.get_activity(section="nothing", since="1979-12-31")[0]["count"] == 0
     assert server.get_activity()[0]["count"] == 0  # nothing in the last day
+
+
+def test_status_shows_the_copier_run(snap):
+    (snap / "heartbeat.json").write_text(json.dumps({"pid": os.getpid(), "time": datetime.now(timezone.utc).isoformat(),
+                                                     "maxPerMinute": 12, "copies": 7, "bytesWritten": 4096,
+                                                     "lastChange": datetime.now(timezone.utc).isoformat()}))
+    out = server.status()[0]
+    assert out["copies_per_minute"] == 12 and out["copier_run"]["copies"] == 7
+    assert out["copier_run"]["bytes_written"] == 4096 and out["copier_run"]["last_change_ago"] == "under a minute ago"

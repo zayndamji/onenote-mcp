@@ -55,6 +55,18 @@ STOP_REASONS = {"SIGINT": "was stopped with Ctrl+C", "SIGHUP": "stopped because 
                 "SIGTERM": "was asked to quit"}
 
 
+def copier_run(root: Path | None = None) -> dict:
+    """This copier run's numbers from its heartbeat: copies, bytes written, last change."""
+    try:
+        beat = json.loads(((root or snapshot_dir()) / "heartbeat.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    last = _parse_time(beat.get("lastChange"))
+    return {k: v for k, v in {"copies": beat.get("copies"), "bytes_written": beat.get("bytesWritten"),
+                              "last_change": last.astimezone().isoformat(timespec="seconds") if last else None,
+                              "last_change_ago": _ago(last)}.items() if v is not None}
+
+
 def max_per_minute(root: Path | None = None) -> int | None:
     """The running copier's --max-per-minute, from its heartbeat."""
     try:

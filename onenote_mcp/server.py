@@ -1,9 +1,14 @@
-"""OneNote MCP server: read-only tools over the copier's snapshot of OneNote for Mac."""
+"""OneNote MCP server: read-only tools over the copier's snapshot of OneNote for Mac.
+
+Every tool takes its options the same way (OPTIONS below): one meaning, one default rule and one
+range per option name, checked by _check with the same messages. Pages are chosen the same way
+everywhere (_resolve): a page ID, a title, or empty for the page being written."""
 
 from __future__ import annotations
 
 import dataclasses
 import io
+import json
 import math
 import re
 import threading
@@ -16,32 +21,35 @@ from mcp.server.mcpserver.exceptions import ToolError
 from PIL import Image as PILImage, ImageDraw
 
 from .cache import EPOCH_1980, CacheDir
-from .render import Header, _font, layout, render_part, render_window
+from .render import OLD_INK, Header, Look, _font, layout, part_window, png, render_image, render_window
 from .searchindex import Page, SearchIndex
 from .snapshot import copier_notice, copier_state, max_per_minute, snapshot_dir, stale_warning, version_dir
 
 INSTRUCTIONS = """Reads the user's Microsoft OneNote notebooks on this Mac, read-only and fully local.
 Most notes are handwritten on an iPad, so read pages as images: get_page_text only has titles and
 typed text. search also matches OneNote's handwriting recognition, which finds pages but is often wrong.
-Typical flow: list_sections, list_pages, recent_pages or search to find a page ID; get_page_overview
+Typical flow: list_sections, list_pages, recent_pages or search to find a page; get_page_overview
 to see the whole page small; then get_page_image (part 1, 2, ...) to read it.
+Every page tool takes page_id as a page ID, a page title, or empty for the page the user is
+writing on now. Image tools share options: zoom, version, header, ink ("color" or "black"),
+pen_scale; list tools share notebook, section, since, limit and offset. status lists every
+option's range.
 current_page shows what the user is writing right now, and get_page_changes only what they wrote
 recently (since="15m"). wait_for_edits waits for them to write and then pause: use it to monitor
 what they write or draw and give just-in-time feedback. get_page_versions lists a page's saved
-versions, and the image tools take version= to show an older one, erased work included. To read small writing, call get_page_region
-with a rectangle in pixels of the zoom 1 part image, and a zoom for its quality.
+versions, and the image tools take version= to show an older one, erased work included. To read
+small writing, call get_page_region with a rectangle in pixels of the zoom 1 part image.
+export_pages saves pages as PDF, PNG or text files for the user.
 If a result starts with a NOTICE FOR CLAUDE, relay it to the user. If an image result has
 behind_latest_edit, the image may lack the page's latest edit: tell the user, as it says."""
 
 mcp = MCPServer("onenote", instructions=INSTRUCTIONS)
 _cache: CacheDir | None = None
+_cache_lock = threading.Lock()
 
 
 def _index() -> SearchIndex:
     return SearchIndex(version_dir() / "FullTextSearchIndex")
-
-
-_cache_lock = threading.Lock()
 
 
 def _cachedir() -> CacheDir:
@@ -91,81 +99,90 @@ def _fail(message: str):
     raise ToolError(f"{notice}\n\n{message}" if notice else message)
 
 
-def _check_count(name: str, value: int, least: int = 1) -> None:
-    if value < least:
-        _fail(f"{name} must be at least {least}, not {value}.")
+# ---- options: one table, one check -------------------------------------------------------------
+
+BASE_PPI, BASE_PART, BASE_MARGIN = 100, 1100, 40  # zoom 1: 100 px per inch, 11 in parts
+MAX_PARTS_PER_CALL = 4
+MAX_REGION_SIDE = 3000  # px; larger images cost many image tokens and clients shrink them anyway
+CLAUDE_MAX_SIDE = 1568  # px; about the largest image Claude sees without shrinking it
+
+# name: (lowest, highest or None). Numbers outside, and NaN, are a tool error.
+BOUNDS: dict[str, tuple[float, float | None]] = {
+    "limit": (1, 500), "offset": (0, None), "version": (0, None),
+    "zoom": (1.0, 3.0), "pen_scale": (0.25, 4.0),
+    "max_side": (400, 3000), "columns": (0, 20),
+    "quiet_seconds": (5, 600), "timeout_seconds": (10, 900),
+}
+CHOICES: dict[str, tuple[str, ...]] = {
+    "ink": ("color", "black"),        # pen colours, or all ink black
+    "context": ("grey", "hide", "color"),  # earlier ink around changes
+    "format": ("pdf", "png", "txt"),  # export_pages
+}
+
+
+def _check(**values) -> None:
+    for name, v in values.items():
+        if name in CHOICES:
+            if v not in CHOICES[name]:
+                _fail(f"{name} must be one of {', '.join(repr(c) for c in CHOICES[name])}, not {v!r}.")
+            continue
+        lo, hi = BOUNDS[name]
+        if isinstance(v, float) and math.isnan(v):
+            _fail(f"{name} must be a number.")
+        if hi is None and v < lo:
+            _fail(f"{name} must be at least {lo:g}, not {v:g}.")
+        if hi is not None and not lo <= v <= hi:
+            _fail(f"{name} must be from {lo:g} to {hi:g}, not {v:g}.")
+
+
+def _look(header: bool, ink: str, pen_scale: float) -> Look:
+    _check(ink=ink, pen_scale=pen_scale)
+    return Look(header=header, ink=ink, pen_scale=pen_scale)
+
+
+def _options(**values) -> dict:
+    """The options a result was made with, echoed back so Claude can see what applied."""
+    return {k: (dataclasses.asdict(v) if isinstance(v, Look) else v) for k, v in values.items()}
+
+
+# ---- choosing pages ----------------------------------------------------------------------------
+
+_GUID = re.compile(r"^\{?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}?$")
+PAGE_HELP = ("a page ID (from list_pages, recent_pages or search), a page title (exact, or a unique part "
+             "of one), or empty for the page the user is writing on now")
+
+
+def _by_title(title: str) -> Page:
+    pages = _index().pages()
+    t = title.strip().lower()
+    matches = [p for p in pages if p.title.strip().lower() == t] or [p for p in pages if t in p.title.lower()]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        _fail(f"No page titled {title!r}. page_id is {PAGE_HELP}.")
+    shown = "; ".join(f"\"{p.title}\" ({p.notebook} / {p.section}, {p.id})" for p in matches[:8])
+    _fail(f"{len(matches)} pages match {title!r}: {shown}{' ...' if len(matches) > 8 else ''}. "
+          f"Pass the page ID.")
 
 
 def _find_page(page_id: str) -> Page:
-    page = _index().page(page_id)
+    if not _GUID.match(page_id.strip()):
+        return _by_title(page_id)
+    page = _index().page(page_id.strip())
     if page is None:
         _fail(f"No page with ID {page_id}. Use search, list_pages or recent_pages to find page IDs.")
     return page
 
 
-@mcp.tool(structured_output=False)
-def status() -> list:
-    """Snapshot freshness and what the snapshot holds. Call when results look stale or empty."""
-    idx = _index()
-    pages = idx.pages()
-    state = copier_state()
-    return _with_notice({
-        "copier_running": state["running"],
-        "last_copy": state["last_copy"],
-        "snapshot": str(snapshot_dir()),
-        "notebooks": sorted({p.notebook for p in pages}),
-        "sections": len({(p.notebook, p.section) for p in pages}),
-        "pages": len(pages),
-        "pages_in_cache": len(_cachedir().files_for_pages([p.id for p in pages])),
-        "warnings": idx.schema_warnings,
-    })
-
-
-@mcp.tool(structured_output=False)
-def list_sections(notebook: str = "") -> list:
-    """Notebooks and their sections, with page counts and when each section was last edited.
-    A short map of everything; use list_pages for the pages. notebook filters by substring."""
-    pages = [p for p in _index().pages() if notebook.lower() in p.notebook.lower()]
-    edited = _edited(pages)
-    tree: dict[str, dict[str, list[Page]]] = {}
-    for p in pages:
-        tree.setdefault(p.notebook, {}).setdefault(p.section, []).append(p)
-    return _with_notice({"notebooks": [
-        {"notebook": nb, "sections": [
-            {"section": sec, "pages": len(ps),
-             "last_modified": _iso(max((edited[p.id] for p in ps if p.id in edited), default=None))}
-            for sec, ps in sorted(secs.items())]}
-        for nb, secs in sorted(tree.items())]})
-
-
-@mcp.tool(structured_output=False)
-def list_pages(notebook: str = "", section: str = "", limit: int = 200, offset: int = 0) -> list:
-    """Pages grouped by notebook and section, with page IDs for the other tools.
-    notebook and section filter by case-insensitive substring. If truncated, call again with
-    offset set to the number of pages already seen."""
-    _check_count("limit", limit)
-    _check_count("offset", offset, 0)
-    pages = [p for p in _index().pages()
-             if notebook.lower() in p.notebook.lower() and section.lower() in p.section.lower()]
-    pages.sort(key=lambda p: (p.notebook, p.section, p.title))
-    shown = pages[offset:offset + limit]
-    edited = _edited(shown)
-    tree: dict[str, dict[str, list[str]]] = {}
-    for p in shown:  # one line per page keeps the listing short
-        when = edited.get(p.id)
-        tree.setdefault(p.notebook, {}).setdefault(p.section, []).append(
-            f"{p.title} | {p.id} | {when.astimezone():%Y-%m-%d %H:%M}" if when else f"{p.title} | {p.id} | ?")
-    return _with_notice({
-        "count": len(pages), "offset": offset, "shown": len(shown),
-        "truncated": offset + len(shown) < len(pages),
-        "page_format": "title | page ID | last edited (local time)",
-        "notebooks": tree})
-
-
-SINCE_HELP = ("an ISO date or time in the user's local time unless it has a zone (2026-12-07, "
-              "2026-12-07T14:30), or a time ago (90s, 15m, 2h, 3d)")
-_AGO = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?|d|days?)\s*(ago)?\s*$", re.I)
-_UNIT = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+def _resolve(page_id: str) -> tuple[Path | None, Page | None, dict]:
+    """(cache file, search index page, page info) for page_id ("" is the page being written)."""
+    if page_id.strip():
+        page = _find_page(page_id)
+        return _cachedir().file_for_page(page.id), page, _page_info(page)
+    found = _current()
+    if found is None:
+        _fail("No pages in the snapshot yet.")
+    return found
 
 
 def _since(since: str) -> datetime | None:
@@ -180,26 +197,110 @@ def _since(since: str) -> datetime | None:
     return d if d.tzinfo else d.astimezone()  # a time without a zone is this Mac's local time
 
 
-@mcp.tool(structured_output=False)
-def recent_pages(limit: int = 10, since: str = "") -> list:
-    """Pages edited most recently, newest first. since keeps only pages edited then or later: an
-    ISO date or time (2026-12-07, 2026-12-07T14:30, in the user's local time unless it has a
-    zone) or a time ago (90s, 15m, 2h, 3d)."""
-    _check_count("limit", limit)
+SINCE_HELP = ("an ISO date or time in the user's local time unless it has a zone (2026-12-07, "
+              "2026-12-07T14:30), or a time ago (90s, 15m, 2h, 3d)")
+_AGO = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?|d|days?)\s*(ago)?\s*$", re.I)
+_UNIT = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def _select(notebook: str, section: str, since: str) -> tuple[list[Page], dict[str, datetime], datetime | None]:
+    """Pages matching the shared filters (substrings, edited at or after since), with edit times."""
     after = _since(since)
-    pages = _index().pages()
+    pages = [p for p in _index().pages()
+             if notebook.lower() in p.notebook.lower() and section.lower() in p.section.lower()]
     edited = _edited(pages)
-    pages = [p for p in pages if p.id in edited and (after is None or edited[p.id] >= after)]
-    pages.sort(key=lambda p: edited[p.id], reverse=True)
-    out = {"pages": [_page_info(p, edited) for p in pages[:limit]]}
+    if after:
+        pages = [p for p in pages if p.id in edited and edited[p.id] >= after]
+    return pages, edited, after
+
+
+def _paged(items: list, limit: int, offset: int) -> tuple[list, dict]:
+    _check(limit=limit, offset=offset)
+    shown = items[offset:offset + limit]
+    return shown, {"count": len(items), "offset": offset, "shown": len(shown),
+                   "truncated": offset + len(shown) < len(items)}
+
+
+# ---- tools: finding pages ----------------------------------------------------------------------
+
+@mcp.tool(structured_output=False)
+def status() -> list:
+    """Snapshot freshness, what the snapshot holds, and every option's range and choices (the
+    same for every tool that takes the option). Call when results look stale or empty."""
+    idx = _index()
+    pages = idx.pages()
+    state = copier_state()
+    return _with_notice({
+        "copier_running": state["running"],
+        "last_copy": state["last_copy"],
+        "copies_per_minute": max_per_minute(),
+        "snapshot": str(snapshot_dir()),
+        "notebooks": sorted({p.notebook for p in pages}),
+        "sections": len({(p.notebook, p.section) for p in pages}),
+        "pages": len(pages),
+        "pages_in_cache": len(_cachedir().files_for_pages([p.id for p in pages])),
+        "option_ranges": {k: [lo, hi] for k, (lo, hi) in BOUNDS.items()},
+        "option_choices": CHOICES,
+        "page_id": PAGE_HELP,
+        "since": SINCE_HELP,
+        "warnings": idx.schema_warnings,
+    })
+
+
+@mcp.tool(structured_output=False)
+def list_sections(notebook: str = "") -> list:
+    """Notebooks and their sections, with page counts and when each section was last edited.
+    A short map of everything; use list_pages for the pages. notebook filters by
+    case-insensitive substring."""
+    pages, edited, _ = _select(notebook, "", "")
+    tree: dict[str, dict[str, list[Page]]] = {}
+    for p in pages:
+        tree.setdefault(p.notebook, {}).setdefault(p.section, []).append(p)
+    return _with_notice({"notebooks": [
+        {"notebook": nb, "sections": [
+            {"section": sec, "pages": len(ps),
+             "last_modified": _iso(max((edited[p.id] for p in ps if p.id in edited), default=None))}
+            for sec, ps in sorted(secs.items())]}
+        for nb, secs in sorted(tree.items())]})
+
+
+@mcp.tool(structured_output=False)
+def list_pages(notebook: str = "", section: str = "", since: str = "", limit: int = 200, offset: int = 0) -> list:
+    """Pages grouped by notebook and section, one "title | page ID | last edited" line each.
+    notebook, section: case-insensitive substrings. since: only pages edited then or later
+    (an ISO date or time in the user's local time, or a time ago like 15m, 2h, 3d).
+    limit (1 to 500, default 200) and offset (default 0): if truncated, call again with offset
+    set to the number of pages already seen. Sorted by notebook, section and title."""
+    pages, edited, after = _select(notebook, section, since)
+    pages.sort(key=lambda p: (p.notebook, p.section, p.title))
+    shown, paging = _paged(pages, limit, offset)
+    tree: dict[str, dict[str, list[str]]] = {}
+    for p in shown:  # one line per page keeps the listing short
+        when = edited.get(p.id)
+        tree.setdefault(p.notebook, {}).setdefault(p.section, []).append(
+            f"{p.title} | {p.id} | {when.astimezone():%Y-%m-%d %H:%M}" if when else f"{p.title} | {p.id} | ?")
+    out = {**paging, "page_format": "title | page ID | last edited (local time)", "notebooks": tree}
     if after:
         out["edited_since"] = _iso(after)
-        out["count"] = len(pages)
     return _with_notice(out)
 
 
 @mcp.tool(structured_output=False)
-def search(query: str, limit: int = 10, handwriting: bool = True) -> list:
+def recent_pages(notebook: str = "", section: str = "", since: str = "", limit: int = 10, offset: int = 0) -> list:
+    """Pages edited most recently, newest first. notebook, section, since, limit (1 to 500,
+    default 10) and offset as in list_pages."""
+    pages, edited, after = _select(notebook, section, since)
+    pages = sorted((p for p in pages if p.id in edited), key=lambda p: edited[p.id], reverse=True)
+    shown, paging = _paged(pages, limit, offset)
+    out = {**paging, "pages": [_page_info(p, edited) for p in shown]}
+    if after:
+        out["edited_since"] = _iso(after)
+    return _with_notice(out)
+
+
+@mcp.tool(structured_output=False)
+def search(query: str, notebook: str = "", section: str = "", since: str = "", handwriting: bool = True,
+           limit: int = 10, offset: int = 0) -> list:
     """Find pages by words in their titles, typed text and handwriting. Handwriting is matched
     through OneNote's own handwriting recognition (handwriting=true, the default; false searches
     titles and typed text only). Each result has found_in, the places its words matched
@@ -208,29 +309,31 @@ def search(query: str, limit: int = 10, handwriting: bool = True) -> list:
     first guess. Ranked by how many query words a page contains, then by where they matched
     (title, then typed text, then handwriting), then by recency. Matching is case-insensitive
     substring per word. Handwriting recognition is often wrong, especially for math: a
-    handwriting match only suggests the page; read it with get_page_image."""
-    _check_count("limit", limit)
-    hits = _index().search(query, limit, handwriting)
-    edited = _edited([h.page for h in hits])
-    return _with_notice({"query": query, "results": [
+    handwriting match only suggests the page; read it with get_page_image.
+    notebook, section, since, limit (1 to 500, default 10) and offset as in list_pages."""
+    _check(limit=limit, offset=offset)
+    pages, edited, _ = _select(notebook, section, since)
+    allowed = {p.id for p in pages}
+    hits = [h for h in _index().search(query, 10 ** 6, handwriting) if h.page.id in allowed]
+    shown, paging = _paged(hits, limit, offset)
+    return _with_notice({"query": query, **paging, "results": [
         {**_page_info(h.page, edited), "matched_words": h.matched_words, "found_in": h.found_in,
-         "snippet": h.snippet} for h in hits]})
+         "snippet": h.snippet} for h in shown]})
 
 
 @mcp.tool(structured_output=False)
-def get_page_text(page_id: str) -> list:
+def get_page_text(page_id: str = "") -> list:
     """A page's typed text in page order (the first line is the title). Handwriting and drawings
-    are not included: use get_page_image for those."""
-    page = _find_page(page_id)
+    are not included: use get_page_image for those. page_id: a page ID, a title, or empty for the
+    page the user is writing on."""
+    _, page, info = _resolve(page_id)
+    if page is None:
+        return _with_notice({**info, "message": "This page is not in the search index yet, so it has no text."})
     lines = [text if kind == "typed" else f"[{kind}] {text}" for kind, text in _index().page_text(page)]
-    return _with_notice({**_page_info(page), "text": "\n".join(lines)})
+    return _with_notice({**info, "text": "\n".join(lines)})
 
 
-MIN_ZOOM, MAX_ZOOM = 1.0, 3.0
-BASE_PPI, BASE_PART, BASE_MARGIN = 100, 1100, 40  # zoom 1: 100 px per inch, 11 in parts
-MAX_PARTS_PER_CALL = 4
-MAX_REGION_SIDE = 3000  # px; larger images cost many image tokens and clients shrink them anyway
-
+# ---- images --------------------------------------------------------------------------------------
 
 def _geometry(zoom: float) -> dict:
     """Render settings for a zoom level. A part stays a letter-size slice at every zoom, so
@@ -239,21 +342,21 @@ def _geometry(zoom: float) -> dict:
             "margin": round(BASE_MARGIN * zoom)}
 
 
-def _check_zoom(zoom: float) -> None:
-    if not MIN_ZOOM <= zoom <= MAX_ZOOM:
-        _fail(f"zoom must be from {MIN_ZOOM:g} to {MAX_ZOOM:g} (1 is 100 px per inch).")
-
-
-def _no_part(parts: int, part: int) -> str:
-    return f"Part {part} does not exist: this page has {parts} part{'s' if parts != 1 else ''} (1 to {parts})."
+def _part_number(part: int, parts: int, name: str = "part") -> int:
+    """1 is the first part, -1 the last; 0 and numbers past either end are errors."""
+    k = part if part > 0 else parts + 1 + part
+    if part == 0 or not 1 <= k <= parts:
+        _fail(f"{'Part' if name == 'part' else name} {part} does not exist: this page has {parts} "
+              f"part{'s' if parts != 1 else ''} (1 to {parts}, or -1 to -{parts} from the end).")
+    return k
 
 
 def _ink_or_message(f: Path | None, meta: dict, version: int = 0):
     """The page's ink, or a result explaining why there is none."""
+    _check(version=version)
     if f is None:
         return None, _with_notice({**meta, "message": "This page is not in OneNote's cache on this Mac. "
                                    "Open it once in OneNote, then try again."})
-    _check_count("version", version, 0)
     try:
         ink = _cachedir().page(f, version)
     except ValueError as e:
@@ -330,101 +433,129 @@ def _common_meta(ink, meta: dict, page: Page | None = None) -> dict:
     return meta
 
 
-def _image_result(ink, page_meta: dict, part: int, zoom: float = 1.0, last_part: int = 0,
-                  page: Page | None = None) -> list:
-    header = Header(page_meta.get("title") or ink.title, ink.created)
+def _header(info: dict, ink) -> Header:
+    return Header(info.get("title") or ink.title, ink.created)
+
+
+def _image_result(ink, info: dict, page: Page | None, part: int, last_part: int, zoom: float, look: Look,
+                  version: int) -> list:
+    header = _header(info, ink)
     g = _geometry(zoom)
     *_, width, height, parts = layout(ink.strokes, g["px_per_inch"], g["part_height"], g["margin"], header=header)
-    last = last_part or part
-    if not 1 <= part <= parts:
-        _fail(_no_part(parts, part))
-    if last < part:
-        _fail(f"last_part ({last}) must be at least part ({part}).")
-    last = min(last, parts)
-    if last - part + 1 > MAX_PARTS_PER_CALL:
-        _fail(f"At most {MAX_PARTS_PER_CALL} parts per call: use last_part up to {part + MAX_PARTS_PER_CALL - 1}.")
+    first = _part_number(part, parts)
+    last = first if last_part == 0 else min(parts, last_part) if last_part > 0 else _part_number(last_part, parts, "last_part")
+    if last < first:
+        _fail(f"last_part ({last_part}) must be at or after part ({part}).")
+    if last - first + 1 > MAX_PARTS_PER_CALL:
+        _fail(f"At most {MAX_PARTS_PER_CALL} parts per call: use last_part up to {first + MAX_PARTS_PER_CALL - 1}.")
     size = lambda k: [width, min(g["part_height"], height - (k - 1) * g["part_height"])]
-    at1 = [round(v / zoom) for v in size(part)]
-    meta = {**page_meta, "part": part, "parts": parts, "zoom": zoom}
-    if last > part:
-        meta["parts_shown"] = list(range(part, last + 1))
-    meta |= {"image_size": size(part) if last == part else {str(k): size(k) for k in range(part, last + 1)},
+    at1 = round(width / zoom)
+    meta = {**info, "part": first, "parts": parts, "zoom": zoom}
+    if last > first:
+        meta["parts_shown"] = list(range(first, last + 1))
+    meta |= {"image_size": size(first) if last == first else {str(k): size(k) for k in range(first, last + 1)},
              "region_coordinates": f"get_page_region takes x, y as pixels of a part's image at zoom 1 "
-                                   f"({at1[0]} px wide), from its top-left corner"
+                                   f"({at1} px wide), from its top-left corner"
                                    + (f"; these images are at zoom {zoom:g}, so divide their pixel positions by {zoom:g}." if zoom != 1 else "."),
              "note": "Ink plus the page title and date are drawn; other typed text and pictures are not "
-                     "(see get_page_text). Each part is a letter-size slice, top to bottom."}
+                     "(see get_page_text). Each part is a letter-size slice, top to bottom.",
+             "options": _options(zoom=zoom, version=version, look=look)}
     if last_part > parts:
         meta["note"] += f" Part {parts} is the last part."
     out = [_common_meta(ink, meta, page)]
-    for k in range(part, last + 1):
-        if last > part:
+    for k in range(first, last + 1):
+        if last > first:
             out.append(f"Part {k} of {parts}:")
-        out.append(Image(data=render_part(ink.strokes, k, g["px_per_inch"], g["part_height"], header=header,
-                                          margin=g["margin"]), format="png"))
+        window = part_window(ink.strokes, k, g["px_per_inch"], g["part_height"], header, g["margin"])
+        out.append(Image(data=render_window(ink.strokes, *window, g["px_per_inch"], header, look=look), format="png"))
     return _with_notice(*out)
 
 
+IMAGE_OPTIONS = """Drawing options, the same for every image tool: zoom (1 to 3) is pixels per inch / 100;
+version (0, the default, is the current page; 1 is the oldest saved version, see
+get_page_versions) shows an older version, with ink erased since then and without ink written
+since; header (default true) draws the page title and date; ink is "color" (default, the pen
+colours) or "black" (all ink black, for contrast); pen_scale (0.25 to 4, default 1) multiplies
+stroke widths, to thicken faint writing in small images. The result's options field echoes
+what was applied."""
+
+
 @mcp.tool(structured_output=False)
-def get_page_image(page_id: str, part: int = 1, zoom: float = 1.0, last_part: int = 0, version: int = 0) -> list:
+def get_page_image(page_id: str = "", part: int = 1, last_part: int = 0, zoom: float = 1.0, version: int = 0,
+                   header: bool = True, ink: str = "color", pen_scale: float = 1.0) -> list:
     """The page's handwriting and drawings as PNGs, one letter-size part (8.5 x 11 in) per image.
-    The result says how many parts the page has; request the others with part=2, 3, ...
-    To get several parts in one call, set last_part: part=1, last_part=3 returns parts 1, 2 and
-    3 (at most 4 per call; a last_part past the end stops at the last part), each image after a
-    "Part k of N:" line. last_part=0 (default) returns only part.
+    page_id: a page ID, a title, or empty for the page the user is writing on.
+    part: 1 is the first part, -1 the last (-2 the one before, ...). The result says how many
+    parts the page has. last_part returns part through last_part in one call (at most 4; also
+    negative from the end; past the end stops at the last part), each image after a "Part k of
+    N:" line; 0 (default) returns only part.
     At zoom 1 (100 px per inch) a part is 1100 px tall and at least 850 px wide, wider when ink
-    runs past the page's right edge. zoom (1 to 3) sharpens small writing: 1.4 is about the
-    largest image Claude sees at full size, and each step up costs more image tokens; for small
-    writing, get_page_region is cheaper. version_time is when what the images show was last
-    changed. If the result has behind_latest_edit, the search index records a later edit that
-    the images may lack. If it has typed_text, the page also has typed text the images leave out.
-    version (from get_page_versions; 0, the default, is the current page) shows an older saved
-    version, with ink erased since then and without ink written since."""
-    _check_zoom(zoom)
-    page = _find_page(page_id)
-    f = _cachedir().file_for_page(page.id)
-    ink, message = _ink_or_message(f, _page_info(page), version)
+    runs past the page's right edge; 1.4 is about the largest image Claude sees at full size, and
+    each step up costs more image tokens (for small writing, get_page_region is cheaper).
+    version_time is when what the images show was last changed. If the result has
+    behind_latest_edit, the search index records a later edit that the images may lack. If it
+    has typed_text, the page also has typed text the images leave out.
+    """ + IMAGE_OPTIONS
+    _check(zoom=zoom)
+    look = _look(header, ink, pen_scale)
+    f, page, info = _resolve(page_id)
+    ink_, message = _ink_or_message(f, info, version)
     if message:
         return message
-    return _image_result(ink, _page_info(page), part, zoom, last_part, page)
+    return _image_result(ink_, info, page, part, last_part, zoom, look, version)
 
 
-OVERVIEW_MAX_SIDE = 1568  # px; about the largest image Claude sees without shrinking it
+@mcp.tool(structured_output=False)
+def current_page(part: int = -1, last_part: int = 0, zoom: float = 1.0, version: int = 0, header: bool = True,
+                 ink: str = "color", pen_scale: float = 1.0) -> list:
+    """The page the user is writing on right now: the page in the cache with the newest edit.
+    The same as get_page_image with an empty page_id, except that part defaults to -1, the last
+    part, where new writing usually is. For only what they wrote recently, use get_page_changes.
+    """ + IMAGE_OPTIONS
+    return get_page_image("", part, last_part, zoom, version, header, ink, pen_scale)
+
+
 OVERVIEW_MAX_SCALE = 0.6  # of the zoom 1 image
 OVERVIEW_GAP, OVERVIEW_LABEL = 16, 22
 
 
 @mcp.tool(structured_output=False)
-def get_page_overview(page_id: str, version: int = 0) -> list:
+def get_page_overview(page_id: str = "", max_side: int = CLAUDE_MAX_SIDE, columns: int = 0, version: int = 0,
+                      header: bool = True, ink: str = "color", pen_scale: float = 1.0) -> list:
     """The whole page in one small image: every part side by side, left to right and top to
     bottom, each labelled with its part number. Use it to see a long page's layout and find
-    where things are, then read them with get_page_image or get_page_region. Writing is too
-    small to read reliably here. The result gives each part's position in this image and the
-    scale, to turn overview pixels into get_page_region coordinates. version as in get_page_image."""
-    page = _find_page(page_id)
-    f = _cachedir().file_for_page(page.id)
-    info = _page_info(page)
-    ink, message = _ink_or_message(f, info, version)
+    where things are, then read them with get_page_image or get_page_region. Writing may be too
+    small to read here. The result gives each part's position in this image and the scale, to
+    turn overview pixels into get_page_region coordinates.
+    page_id as in get_page_image. max_side (400 to 3000, default 1568, about the largest image
+    Claude sees unshrunk) bounds the image's longer side. columns (0 to 20; 0, the default,
+    picks the count that shows the parts largest). The parts are drawn at most 0.6 times zoom 1.
+    version, header, ink and pen_scale as in get_page_image (ink is at least 1 px wide here)."""
+    _check(max_side=max_side, columns=columns)
+    look = _look(header, ink, pen_scale)
+    f, page, info = _resolve(page_id)
+    ink_, message = _ink_or_message(f, info, version)
     if message:
         return message
-    header = Header(page.title or ink.title, ink.created)
+    hd = _header(info, ink_)
     g1 = _geometry(1.0)
-    *_, width1, height1, parts = layout(ink.strokes, g1["px_per_inch"], g1["part_height"], g1["margin"], header=header)
-    # the column count that shows the parts largest within OVERVIEW_MAX_SIDE
-    best = None
-    for cols in range(1, parts + 1):
+    *_, width1, height1, parts = layout(ink_.strokes, g1["px_per_inch"], g1["part_height"], g1["margin"], header=hd)
+
+    def fit(cols: int) -> float:
         rows = math.ceil(parts / cols)
-        s = min((OVERVIEW_MAX_SIDE - (cols + 1) * OVERVIEW_GAP) / (cols * width1),
-                (OVERVIEW_MAX_SIDE - rows * (OVERVIEW_GAP + OVERVIEW_LABEL) - OVERVIEW_GAP) / (rows * g1["part_height"]),
-                OVERVIEW_MAX_SCALE)
-        if best is None or s > best[0] + 1e-9:
-            best = (s, cols, rows)
-    s, cols, rows = best
-    ppi = max(1, math.floor(BASE_PPI * s))  # down, so the sheet stays within OVERVIEW_MAX_SIDE
+        return min((max_side - (cols + 1) * OVERVIEW_GAP) / (cols * width1),
+                   (max_side - rows * (OVERVIEW_GAP + OVERVIEW_LABEL) - OVERVIEW_GAP) / (rows * g1["part_height"]),
+                   OVERVIEW_MAX_SCALE)
+
+    cols = min(columns, parts) if columns else max(range(1, parts + 1), key=lambda c: (fit(c), -c))
+    rows = math.ceil(parts / cols)
+    s = fit(cols)
+    if s <= 0:
+        _fail(f"{parts} parts do not fit in {max_side} px with {cols} columns: raise max_side or change columns.")
+    ppi = max(1, math.floor(BASE_PPI * s))  # down, so the sheet stays within max_side
     s = ppi / BASE_PPI  # whole pixels per inch, so parts line up exactly
     pw, ph = math.floor(width1 * s), round(g1["part_height"] * s)
-    tall = PILImage.open(io.BytesIO(render_window(ink.strokes, 0, 0, pw, math.ceil(height1 * s), ppi, header,
-                                                  min_width_px=1.0)))
+    tall = render_image(ink_.strokes, 0, 0, pw, math.ceil(height1 * s), ppi, hd, min_width_px=1.0, look=look)
     W = cols * pw + (cols + 1) * OVERVIEW_GAP
     H = rows * (ph + OVERVIEW_LABEL + OVERVIEW_GAP) + OVERVIEW_GAP
     sheet = PILImage.new("RGB", (W, H), (236, 236, 236))
@@ -441,45 +572,44 @@ def get_page_overview(page_id: str, version: int = 0) -> list:
         draw.rectangle((x - 1, y - 1, x + pw, y + piece.height), outline=(160, 160, 160))
         draw.text((x, y - 4), f"Part {k}", fill=(60, 60, 60), font=font, anchor="ls")
         positions[k] = [x, y]
-    buf = io.BytesIO()
-    sheet.save(buf, "PNG", optimize=True)
-    meta = _common_meta(ink, page=page, meta={**info, "parts": parts, "image_size": [W, H], "columns": cols,
-                              "scale": round(s, 4),
-                              "part_positions": {str(k): v for k, v in positions.items()},
-                              "region_coordinates": f"Each part's top-left corner is at part_positions[part] in this image. "
-                                                    f"For get_page_region on part k: x = (overview x - left) / {s:g}, "
-                                                    f"y = (overview y - top) / {s:g}."})
-    return _with_notice(meta, Image(data=buf.getvalue(), format="png"))
+    meta = _common_meta(ink_, page=page, meta={**info, "parts": parts, "image_size": [W, H], "columns": cols,
+                        "scale": round(s, 4),
+                        "part_positions": {str(k): v for k, v in positions.items()},
+                        "region_coordinates": f"Each part's top-left corner is at part_positions[part] in this image. "
+                                              f"For get_page_region on part k: x = (overview x - left) / {s:g}, "
+                                              f"y = (overview y - top) / {s:g}.",
+                        "options": _options(max_side=max_side, columns=columns, version=version, look=look)})
+    return _with_notice(meta, Image(data=png(sheet), format="png"))
 
 
 @mcp.tool(structured_output=False)
-def get_page_region(page_id: str, part: int, x1: float, y1: float, x2: float, y2: float, zoom: float = 2.0,
-                    version: int = 0) -> list:
+def get_page_region(x1: float, y1: float, x2: float, y2: float, page_id: str = "", part: int = 1,
+                    zoom: float = 2.0, version: int = 0, header: bool = True, ink: str = "color",
+                    pen_scale: float = 1.0) -> list:
     """A close-up of one rectangle of a page, for small or dense writing.
     Coordinates are pixels in the part image that get_page_image returns at zoom 1 (100 px per
     inch of page): x from that image's left edge, y from its top, (x1, y1) the top-left corner
     and (x2, y2) the bottom-right. If you looked at an image with a higher zoom, divide its pixel
     positions by that zoom first. y may go below this part's bottom (or above 0) to continue into
-    the next (or previous) part.
-    zoom (1 to 3) is the close-up's quality: the region comes back zoom times larger than in the
-    zoom 1 image. A 200 x 150 px region at zoom 3 is a 600 x 450 px image.
-    version as in get_page_image."""
-    _check_zoom(zoom)
+    the next (or previous) part. Coordinates are the same whatever header, ink or pen_scale.
+    page_id and part as in get_page_image (part -1 is the last part).
+    zoom (1 to 3, default 2) is the close-up's quality: the region comes back zoom times larger
+    than in the zoom 1 image (a 200 x 150 px region at zoom 3 is 600 x 450 px), at most 3000 px
+    a side. version, header, ink and pen_scale as in get_page_image."""
+    _check(zoom=zoom)
+    look = _look(header, ink, pen_scale)
     if any(math.isnan(v) for v in (x1, y1, x2, y2)):
         _fail("x1, y1, x2 and y2 must be numbers.")
     if not (x2 > x1 and y2 > y1):
         _fail("Give the top-left corner as (x1, y1) and the bottom-right as (x2, y2), with x2 > x1 and y2 > y1.")
-    page = _find_page(page_id)
-    f = _cachedir().file_for_page(page.id)
-    info = _page_info(page)
-    ink, message = _ink_or_message(f, info, version)
+    f, page, info = _resolve(page_id)
+    ink_, message = _ink_or_message(f, info, version)
     if message:
         return message
-    header = Header(page.title or ink.title, ink.created)
+    hd = _header(info, ink_)
     g1 = _geometry(1.0)
-    *_, width1, height1, parts = layout(ink.strokes, g1["px_per_inch"], g1["part_height"], g1["margin"], header=header)
-    if not 1 <= part <= parts:
-        _fail(_no_part(parts, part))
+    *_, width1, height1, parts = layout(ink_.strokes, g1["px_per_inch"], g1["part_height"], g1["margin"], header=hd)
+    part = _part_number(part, parts)
     top0 = (part - 1) * g1["part_height"]
     # trim to the page, in zoom 1 pixels
     cx1, cx2 = max(0.0, x1), min(float(width1), x2)
@@ -492,17 +622,18 @@ def get_page_region(page_id: str, part: int, x1: float, y1: float, x2: float, y2
     w, h = round((cx2 - cx1) * r), round((cy2 - cy1) * r)
     if max(w, h) > MAX_REGION_SIDE:
         most = int(MAX_REGION_SIDE / max(cx2 - cx1, cy2 - cy1) * 10) / 10
-        if most >= MIN_ZOOM:
+        if most >= BOUNDS["zoom"][0]:
             _fail(f"That would be a {w} x {h} px image. Use a smaller rectangle or a zoom of at most {most:g}.")
         _fail(f"That rectangle is {round(cx2 - cx1)} x {round(cy2 - cy1)} px at zoom 1, more than "
               f"{MAX_REGION_SIDE} px on a side even at zoom 1. Use a smaller rectangle, or get_page_image "
               f"or get_page_overview for large areas.")
-    png = render_window(ink.strokes, round(cx1 * r), round((top0 + cy1) * r), w, h, g["px_per_inch"], header)
+    data = render_window(ink_.strokes, round(cx1 * r), round((top0 + cy1) * r), w, h, g["px_per_inch"], hd, look=look)
     meta = {**info, "part": part, "parts": parts,
             "region": {"x1": cx1, "y1": cy1, "x2": cx2, "y2": cy2}, "zoom": zoom, "image_size": [w, h],
             "note": f"Pixels of part {part}'s zoom 1 image, shown {zoom:g} times larger."
-                    + (" The rectangle was trimmed to the page." if (cx1, cy1, cx2, cy2) != (x1, y1, x2, y2) else "")}
-    return _with_notice(_common_meta(ink, meta, page), Image(data=png, format="png"))
+                    + (" The rectangle was trimmed to the page." if (cx1, cy1, cx2, cy2) != (x1, y1, x2, y2) else ""),
+            "options": _options(zoom=zoom, version=version, look=look)}
+    return _with_notice(_common_meta(ink_, meta, page), Image(data=data, format="png"))
 
 
 def _mtime(f: Path) -> float:
@@ -540,63 +671,17 @@ def _current() -> tuple[Path, Page | None, dict] | None:
     return newest, page, meta
 
 
-@mcp.tool(structured_output=False)
-def current_page(part: int = 0, zoom: float = 1.0) -> list:
-    """The page the user is writing on right now: the page in the cache with the newest edit.
-    part=0 (default) returns the last part, where new writing usually is. zoom as in get_page_image.
-    For only what they wrote recently, use get_page_changes."""
-    _check_zoom(zoom)
-    found = _current()
-    if found is None:
-        return _with_notice("No pages in the snapshot yet.")
-    newest, page, meta = found
-    ink = _cachedir().page(newest)
-    meta["title"] = meta["title"] or ink.title
-    if not ink.strokes:
-        return _with_notice({**meta, "message": "This page has no ink in the cache yet."})
-    if part == 0:
-        g = _geometry(zoom)
-        part = layout(ink.strokes, g["px_per_inch"], g["part_height"], g["margin"],
-                      header=Header(meta.get("title") or ink.title, ink.created))[-1]
-    return _image_result(ink, meta, part, zoom, page=page)
+# ---- changes, watching, versions ----------------------------------------------------------------
 
-
-OLD_INK = (205, 205, 205)  # earlier ink in get_page_changes: light grey, for context
-CHANGES_MAX_SIDE = 1568  # px; about the largest image Claude sees without shrinking it
 CHANGES_PAD = 30  # zoom 1 px around the new ink
 CHANGES_MIN_ZOOM = 0.6  # below this, show only the newest new ink that fits at zoom 1
 
 
-@mcp.tool(structured_output=False)
-def get_page_changes(page_id: str = "", since: str = "15m", zoom: float = 1.5) -> list:
-    """Only the ink written (or changed) since a time, as one close-up: new ink in its colours,
-    earlier ink around it light grey for context. Use it to check what the user just wrote.
-    page_id defaults to the page they are writing on (as current_page). since is an ISO date or
-    time in the user's local time (2026-12-07T14:30) or a time ago (90s, 15m, 2h, 3d); default
-    15m. zoom (1 to 3) as in get_page_region; it is lowered when the new ink covers a large area,
-    to keep the image readable whole. The result says which parts hold new ink and where, in
-    get_page_region coordinates. Stroke times come from OneNote's ink containers (about one
-    per stroke): ink that was moved keeps its time, ink partly erased gets the erase time."""
-    _check_zoom(zoom)
-    after = _since(since) or _fail(f"since must be {SINCE_HELP}.")
-    if page_id:
-        page = _find_page(page_id)
-        f = _cachedir().file_for_page(page.id)
-        info = _page_info(page)
-    else:
-        found = _current()
-        if found is None:
-            return _with_notice("No pages in the snapshot yet.")
-        f, page, info = found
-    ink, message = _ink_or_message(f, info)
-    if message:
-        return message
-    return _changes_result(ink, page, info, after, zoom)
-
-
-def _changes_result(ink, page: Page | None, info: dict, after: datetime, zoom: float, extra: dict | None = None) -> list:
-    """get_page_changes' result: the ink changed since after, close up, other ink grey."""
+def _changes_result(ink, page: Page | None, info: dict, after: datetime, zoom: float, context: str, look: Look,
+                    extra: dict | None = None) -> list:
+    """get_page_changes' result: the ink changed since after, close up, other ink as context says."""
     info = {**info, "title": info.get("title") or ink.title, **(extra or {})}
+    opts = _options(zoom=zoom, context=context, look=look)
     new = [st for st in ink.strokes if st.time and st.time >= after]
     if not new:
         times = [st.time for st in ink.strokes if st.time]
@@ -606,11 +691,12 @@ def _changes_result(ink, page: Page | None, info: dict, after: datetime, zoom: f
                             "message": (f"No ink on this page was written since {_iso(after)}, but the page "
                                         f"changed at {_iso(ink.last_edit)} (ink erased or moved, or typed text)."
                                         if changed else f"No ink on this page was written or changed since {_iso(after)}.")
-                                       + (f" The newest ink is from {_iso(latest)}." if latest else "")}))
-    header = Header(info["title"], ink.created)
+                                       + (f" The newest ink is from {_iso(latest)}." if latest else ""),
+                            "options": opts}))
+    hd = _header(info, ink)
     g1 = _geometry(1.0)
     scale, ox, oy, width1, height1, parts = layout(ink.strokes, g1["px_per_inch"], g1["part_height"],
-                                                   g1["margin"], header=header)
+                                                   g1["margin"], header=hd)
     in_parts = sorted({int(((y - oy) * scale) // g1["part_height"]) + 1 for st in new for _, y in st.points})
 
     def box(strokes):
@@ -621,49 +707,80 @@ def _changes_result(ink, page: Page | None, info: dict, after: datetime, zoom: f
 
     bx1, bx2, by1, by2 = box(new)
     total = len(new)
-    if CHANGES_MAX_SIDE / max(bx2 - bx1, by2 - by1) < CHANGES_MIN_ZOOM:
+    if CLAUDE_MAX_SIDE / max(bx2 - bx1, by2 - by1) < CHANGES_MIN_ZOOM:
         # Too much for one readable image: the newest strokes that fit at zoom 1, growing the box
         # one stroke at a time, newest first.
         keep, b = [], None
         for st in sorted(new, key=lambda st: st.time, reverse=True):
             one = box([st])
             nb = one if b is None else (min(b[0], one[0]), max(b[1], one[1]), min(b[2], one[2]), max(b[3], one[3]))
-            if keep and max(nb[1] - nb[0], nb[3] - nb[2]) > CHANGES_MAX_SIDE:
+            if keep and max(nb[1] - nb[0], nb[3] - nb[2]) > CLAUDE_MAX_SIDE:
                 break
             keep.append(st)
             b = nb
         new = keep
         bx1, bx2, by1, by2 = b
-    z = min(zoom, CHANGES_MAX_SIDE / max(bx2 - bx1, by2 - by1))
+    z = min(zoom, CLAUDE_MAX_SIDE / max(bx2 - bx1, by2 - by1))
     ppi = max(1, math.floor(BASE_PPI * z))
     r = ppi / BASE_PPI
     w, h = max(1, round((bx2 - bx1) * r)), max(1, round((by2 - by1) * r))
     fresh = set(map(id, new))
-    shown = [st if id(st) in fresh else dataclasses.replace(st, color=OLD_INK) for st in ink.strokes]
-    png = render_window(shown, round(bx1 * r), round(by1 * r), w, h, ppi, header,
-                        min_width_px=1.0 if r < 1 else 1 / 3)
+    if context == "hide":
+        shown = [st for st in ink.strokes if id(st) in fresh]
+    elif context == "grey":
+        shown = [st if id(st) in fresh else dataclasses.replace(st, color=OLD_INK) for st in ink.strokes]
+    else:
+        shown = ink.strokes
+    data = render_window(shown, round(bx1 * r), round(by1 * r), w, h, ppi, hd,
+                         min_width_px=1.0 if r < 1 else 1 / 3, look=look)
     part = int(by1 // g1["part_height"]) + 1
     top0 = (part - 1) * g1["part_height"]
+    context_note = {"grey": "earlier ink light grey", "hide": "earlier ink left out", "color": "earlier ink in its colours too"}
     meta = {**info, "since": _iso(after), "new_strokes": total, "of_strokes": len(ink.strokes),
             "new_ink_from": _iso(min(st.time for st in new)), "new_ink_to": _iso(max(st.time for st in new)),
             "parts_with_new_ink": in_parts, "parts": parts,
             "region": {"part": part, "x1": round(bx1, 1), "y1": round(by1 - top0, 1),
                        "x2": round(bx2, 1), "y2": round(by2 - top0, 1)},
             "zoom": round(r, 2), "image_size": [w, h],
-            "note": "New ink in its colours, earlier ink light grey. region is this image's area in "
+            "note": f"New ink in its colours, {context_note[context]}. region is this image's area in "
                     "get_page_region coordinates (zoom 1 pixels of that part; y can run into later parts)."
                     + (f" zoom was lowered to {r:g} so the whole area fits; call get_page_region on part of "
-                       f"it for detail." if r < zoom - 1e-9 else "")}
+                       f"it for detail." if r < zoom - 1e-9 else ""),
+            "options": opts}
     if len(new) < total:
         meta["shown"] = (f"The new ink covers too much for one readable image, so this shows the newest "
                          f"{len(new)} of {total} new strokes (from {meta['new_ink_from']}). The rest is in "
                          f"parts_with_new_ink: read those with get_page_image, or call again with a later since.")
-    return _with_notice(_common_meta(ink, meta, page), Image(data=png, format="png"))
+    return _with_notice(_common_meta(ink, meta, page), Image(data=data, format="png"))
+
+
+CHANGES_OPTIONS = """zoom (1 to 3, default 1.5) is lowered when the new ink covers a large area, to keep the
+image readable whole (about 1568 px a side at most). context is how earlier ink around the change
+is drawn: "grey" (default, light grey), "hide" (left out) or "color" (in its colours). header,
+ink and pen_scale as in get_page_image."""
+
+
+@mcp.tool(structured_output=False)
+def get_page_changes(page_id: str = "", since: str = "15m", zoom: float = 1.5, context: str = "grey",
+                     header: bool = True, ink: str = "color", pen_scale: float = 1.0) -> list:
+    """Only the ink written (or changed) since a time, as one close-up. Use it to check what
+    the user just wrote. page_id as in get_page_image (empty, the default, is the page they are
+    writing on). since: an ISO date or time in the user's local time (2026-12-07T14:30) or a
+    time ago (90s, 15m, 2h, 3d); default 15m. The result says which parts hold new ink and where,
+    in get_page_region coordinates. Stroke times come from OneNote's ink containers (about one
+    per stroke): ink that was moved keeps its time, ink partly erased gets the erase time.
+    """ + CHANGES_OPTIONS
+    _check(zoom=zoom, context=context)
+    look = _look(header, ink, pen_scale)
+    after = _since(since) or _fail(f"since must be {SINCE_HELP}.")
+    f, page, info = _resolve(page_id)
+    ink_, message = _ink_or_message(f, info)
+    if message:
+        return message
+    return _changes_result(ink_, page, info, after, zoom, context, look)
 
 
 WATCH_POLL = 2.0  # s between looks at the snapshot
-QUIET_RANGE = (5, 600)  # s
-TIMEOUT_RANGE = (10, 900)  # s
 
 
 def _incomplete_warning() -> str:
@@ -674,37 +791,34 @@ def _incomplete_warning() -> str:
             f"be missing: if they matter, call get_page_changes again in a little while, or check with the user.")
 
 
-def _watched(page_id: str) -> tuple[Path | None, Page | None, dict]:
-    if page_id:
-        page = _find_page(page_id)
-        return _cachedir().file_for_page(page.id), page, _page_info(page)
-    found = _current()
-    return found if found else (None, None, {})
-
-
 @mcp.tool(structured_output=False)
-def wait_for_edits(page_id: str = "", quiet_seconds: float = 20, timeout_seconds: float = 120, zoom: float = 1.5) -> list:
+def wait_for_edits(page_id: str = "", quiet_seconds: float = 20, timeout_seconds: float = 120, zoom: float = 1.5,
+                   context: str = "grey", header: bool = True, ink: str = "color", pen_scale: float = 1.0) -> list:
     """Waits for the user to write, then for them to stop, and returns what they wrote or drew.
     Use it to monitor what the user is writing or drawing as they work, without polling, and to
     give just-in-time feedback: check each step of a problem as they finish it, catch a mistake
     before they build on it, or answer once they pause.
     It waits until ink on the page changes after this call starts, then until the user has not
     edited for quiet_seconds (5 to 600, default 20; raised to the copier's copy interval plus a
-    little when shorter): no new edit seen for that long and the newest edit at least that old. Then it returns the change like get_page_changes (new ink in
-    its colours, earlier ink grey), since the moment this call started.
-    page_id: the page to watch; empty (default) follows whichever page the user is writing on.
-    timeout_seconds (10 to 900, default 120): the longest it waits. It returns then with what it
-    has, saying whether the user was still writing or nothing changed; call it again to keep
-    watching. The result always says it may not have every edit (copy and sync delays). It
-    returns at once if the copier is not running, since no edits can arrive then."""
-    _check_zoom(zoom)
-    if not QUIET_RANGE[0] <= quiet_seconds <= QUIET_RANGE[1]:
-        _fail(f"quiet_seconds must be from {QUIET_RANGE[0]} to {QUIET_RANGE[1]}.")
-    if not TIMEOUT_RANGE[0] <= timeout_seconds <= TIMEOUT_RANGE[1]:
-        _fail(f"timeout_seconds must be from {TIMEOUT_RANGE[0]} to {TIMEOUT_RANGE[1]}.")
+    little when shorter): no new edit seen for that long and the newest edit at least that old.
+    Then it returns the change like get_page_changes, since the moment this call started.
+    page_id as in get_page_image; empty (default) follows whichever page the user is writing on.
+    timeout_seconds (10 to 900, default 120): the longest it waits (it may run one poll, about
+    2 s, over). It returns then with what it has, saying whether the user was still writing or
+    nothing changed; call it again to keep watching. The result always says it may not have
+    every edit (copy and sync delays). It returns at once if the copier is not running, since no
+    edits can arrive then, or if the page is not in the cache.
+    """ + CHANGES_OPTIONS
+    _check(quiet_seconds=quiet_seconds, timeout_seconds=timeout_seconds, zoom=zoom, context=context)
+    look = _look(header, ink, pen_scale)
     if not copier_state()["running"]:
         return _with_notice("The copier is not running, so no new edits can reach the snapshot: nothing to "
                             "wait for. Ask the user to start it, then call again.")
+    if page_id.strip():
+        f, _, info = _resolve(page_id)
+        if f is None:
+            return _with_notice({**info, "message": "This page is not in OneNote's cache on this Mac, so its edits "
+                                 "cannot be seen. Open it once in OneNote, then call again."})
     # A pause shorter than the copier's interval can fall between two copies while the user writes.
     asked = quiet_seconds
     quiet_seconds = max(quiet_seconds, 60 / (max_per_minute() or 12) + WATCH_POLL)
@@ -714,16 +828,20 @@ def wait_for_edits(page_id: str = "", quiet_seconds: float = 20, timeout_seconds
     seen_edit: datetime | None = None   # the newest edit time seen so far
     changed_at: float | None = None     # when (monotonic) a newer edit was last seen
     watched = None  # (file, page, info) where the newest edit was seen
+    quiet_for = None
     while True:
-        f, page, info = _watched(page_id)
-        ink = None
+        try:
+            f, page, info = _resolve(page_id)
+        except ToolError:  # no pages yet
+            f, page, info = None, None, {}
+        ink_ = None
         if f is not None:
             try:
-                ink = _cachedir().page(f)
+                ink_ = _cachedir().page(f)
             except FileNotFoundError:  # moved out of cache/tmp: look again
                 pass
-        if ink is not None:
-            times = [st.time for st in ink.strokes if st.time] + ([ink.last_edit] if ink.last_edit else [])
+        if ink_ is not None:
+            times = [st.time for st in ink_.strokes if st.time] + ([ink_.last_edit] if ink_.last_edit else [])
             newest = max(times) if times else None
             if newest and newest >= started and (seen_edit is None or newest > seen_edit
                                                  or (watched and f != watched[0])):
@@ -734,8 +852,7 @@ def wait_for_edits(page_id: str = "", quiet_seconds: float = 20, timeout_seconds
         quiet_for = None if changed_at is None else min(
             time.monotonic() - changed_at,
             (now_wall - seen_edit).total_seconds() if seen_edit <= now_wall else float("inf"))
-        timed_out = time.monotonic() >= deadline
-        if quiet_for is not None and quiet_for >= quiet_seconds or timed_out:
+        if quiet_for is not None and quiet_for >= quiet_seconds or time.monotonic() >= deadline:
             break
         time.sleep(max(0.0, min(WATCH_POLL, deadline - time.monotonic())))
     waited = round(time.monotonic() - t0)
@@ -745,7 +862,7 @@ def wait_for_edits(page_id: str = "", quiet_seconds: float = 20, timeout_seconds
         status["quiet_note"] = (f"quiet_seconds was raised from {asked:g} to {quiet_seconds:g}: a shorter pause "
                                 f"can fall between two of the copier's copies while the user is still writing.")
     if seen_edit is None:
-        status["result"] = (f"No edits in {waited} s on " + (f"\"{info.get('title')}\"" if page_id else "any page")
+        status["result"] = (f"No edits in {waited} s on " + (f"\"{info.get('title')}\"" if page_id.strip() else "any page")
                             + ". Call again to keep watching.")
         return _with_notice(status)
     if quiet_for is not None and quiet_for >= quiet_seconds:
@@ -756,30 +873,225 @@ def wait_for_edits(page_id: str = "", quiet_seconds: float = 20, timeout_seconds
                             f"{_iso(seen_edit)}): this shows their work so far. Call again to see the rest.")
     f, page, info = watched
     try:
-        ink = _cachedir().page(f)
+        ink_ = _cachedir().page(f)
     except FileNotFoundError:
         _fail("OneNote just moved the page's cache file (out of its tmp folder). Call again.")
-    return _changes_result(ink, page, info, started, zoom, status)
+    return _changes_result(ink_, page, info, started, zoom, context, look, status)
 
 
 @mcp.tool(structured_output=False)
-def get_page_versions(page_id: str, limit: int = 50) -> list:
+def get_page_versions(page_id: str = "", limit: int = 50, offset: int = 0) -> list:
     """A page's saved versions in OneNote's cache, newest first, with when each was saved. Pass a
     version number to get_page_image, get_page_overview or get_page_region to see that version,
     for example to find work the user erased. A version holds edits made until the next one was
     saved. Older versions can have parts missing, when the cache has not kept them (their
-    results say so)."""
-    _check_count("limit", limit)
-    page = _find_page(page_id)
-    f = _cachedir().file_for_page(page.id)
-    info = _page_info(page)
-    ink, message = _ink_or_message(f, info)
+    results say so). page_id as in get_page_image; limit (1 to 500, default 50) and offset as
+    in list_pages."""
+    _check(limit=limit, offset=offset)
+    f, page, info = _resolve(page_id)
+    ink_, message = _ink_or_message(f, info)
     if message:
         return message
-    n = len(ink.versions)
-    rows = [{"version": k, "saved": _iso(ink.versions[k - 1])} for k in range(n, max(0, n - limit), -1)]
-    return _with_notice({**info, "versions": n, "shown": len(rows), "list": rows,
+    n = len(ink_.versions)
+    rows = [{"version": k, "saved": _iso(ink_.versions[k - 1])} for k in range(n, 0, -1)]
+    shown, paging = _paged(rows, limit, offset)
+    return _with_notice({**info, "versions": n, **paging, "list": shown,
                          "note": f"Version {n} is the current page; 1 is the oldest the cache holds."})
+
+
+# ---- export --------------------------------------------------------------------------------------
+
+EXPORT_FOLDER = Path.home() / "OneNote Exports"
+EXPORT_MANIFEST = ".onenote-export.json"
+ONENOTE_CONTAINER = "Library/Containers/com.microsoft.onenote.mac"  # in the home folder
+PDF_QUALITY = 90  # JPEG quality inside the PDF (Pillow stores RGB pages as JPEG)
+
+
+def _export_folder(folder: str) -> Path:
+    p = Path(folder).expanduser() if folder.strip() else EXPORT_FOLDER
+    if not p.is_absolute():
+        _fail("folder must be an absolute path or start with ~ (default ~/OneNote Exports).")
+    p = p.resolve()
+    home = Path.home().resolve()
+    if p != home and home not in p.parents:
+        _fail(f"folder must be inside the home folder ({home}).")
+    for no in ((home / ONENOTE_CONTAINER).resolve(), snapshot_dir().resolve()):
+        if p == no or no in p.parents:
+            _fail("folder must not be inside OneNote's data or the copier's snapshot: those are never written to.")
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        _fail(f"Can't create {p}: {e.strerror}. macOS may not let this app write there (Desktop, Documents and "
+              f"Downloads need permission); the default ~/OneNote Exports works.")
+    return p
+
+
+def _safe(name: str) -> str:
+    name = re.sub(r"[/:\\\x00-\x1f]", "-", name).strip(" .")
+    return (name or "Untitled")[:120]
+
+
+def _export_pages(pages: list[Page], folder: Path, fmt: str, one_file: bool, name: str, only_changed: bool,
+                  zoom: float, version: int, look: Look) -> dict:
+    t0 = time.monotonic()
+    edited = _edited(pages)
+    cache = _cachedir()
+    files = cache.files_for_pages([p.id for p in pages])
+    mpath = folder / EXPORT_MANIFEST
+    try:
+        manifest = json.loads(mpath.read_text())
+    except (OSError, ValueError):
+        manifest = {}
+    done = manifest.setdefault("pages", {})
+    key = json.dumps(_options(format=fmt, one_file=one_file, zoom=zoom, version=version, look=look), sort_keys=True)
+    titles: dict[tuple, int] = {}
+    for p in pages:
+        titles[(p.notebook, p.section, p.title)] = titles.get((p.notebook, p.section, p.title), 0) + 1
+    g = _geometry(zoom)
+    report = {"written": [], "unchanged": 0, "not_in_cache": [], "no_ink": []}
+
+    def stem(p: Page) -> Path:
+        base = _safe(p.title) + (f" ({p.id[:8]})" if titles[(p.notebook, p.section, p.title)] > 1 else "")
+        return folder / _safe(p.notebook) / _safe(p.section) / base
+
+    def parts_of(p: Page):
+        """The page's part images, or None (and noted in the report) when it has no ink."""
+        if p.id not in files:
+            report["not_in_cache"].append(p.title)
+            return None
+        try:
+            ink_ = cache.page(files[p.id], version)
+        except (ValueError, FileNotFoundError):
+            report["no_ink"].append(p.title)
+            return None
+        if not ink_.strokes:
+            report["no_ink"].append(p.title)
+            return None
+        hd = Header(p.title or ink_.title, ink_.created)
+        n = layout(ink_.strokes, g["px_per_inch"], g["part_height"], g["margin"], header=hd)[-1]
+        return (render_image(ink_.strokes, *part_window(ink_.strokes, k, g["px_per_inch"], g["part_height"], hd,
+                                                        g["margin"]), g["px_per_inch"], hd, look=look)
+                for k in range(1, n + 1))
+
+    def unchanged(p: Page, out: list[Path]) -> bool:
+        d = done.get(p.id)
+        return (only_changed and d is not None and d.get("last_modified") == _iso(edited.get(p.id))
+                and d.get("options") == key and all(Path(x).exists() for x in d.get("files", [])) and bool(out or d.get("files")))
+
+    def record(p: Page, out: list[Path]) -> None:
+        done[p.id] = {"title": p.title, "last_modified": _iso(edited.get(p.id)), "options": key,
+                      "files": [str(x) for x in out]}
+        report["written"] += [str(x) for x in out]
+
+    if one_file:
+        target = folder / (_safe(name) + "." + fmt if name.strip() else
+                           f"OneNote export {datetime.now():%Y-%m-%d %H%M}.{fmt}")
+        if fmt == "png":
+            _fail("one_file works with format \"pdf\" or \"txt\"; PNG is one file per part.")
+        if only_changed and all(unchanged(p, []) for p in pages) and target.exists():
+            report["unchanged"] = len(pages)
+        elif fmt == "txt":
+            idx = _index()
+            target.write_text("\n\n".join(f"# {p.title}\n({p.notebook} / {p.section}, {_iso(edited.get(p.id))})\n\n"
+                                          + "\n".join(t for _, t in idx.page_text(p)) for p in pages) + "\n")
+            for p in pages:
+                record(p, [])
+            report["written"] = [str(target)]
+        else:
+            first = True
+            for p in pages:
+                imgs = parts_of(p)
+                for im in imgs or ():
+                    im.save(target, "PDF", resolution=g["px_per_inch"], quality=PDF_QUALITY, append=not first)
+                    first = False
+                if imgs is not None:
+                    record(p, [])
+            report["written"] = [str(target)] if not first else []
+    else:
+        for p in pages:
+            base = stem(p)
+            prior = [Path(x) for x in done.get(p.id, {}).get("files", [])]
+            if unchanged(p, prior):
+                report["unchanged"] += 1
+                continue
+            base.parent.mkdir(parents=True, exist_ok=True)
+            if fmt == "txt":
+                out = [base.with_suffix(".txt")]
+                out[0].write_text(f"{p.title}\n({p.notebook} / {p.section}, {_iso(edited.get(p.id))})\n\n"
+                                  + "\n".join(t for _, t in _index().page_text(p)) + "\n")
+                record(p, out)
+                continue
+            imgs = parts_of(p)
+            if imgs is None:
+                continue
+            out = []
+            for k, im in enumerate(imgs, 1):
+                if fmt == "pdf":
+                    path = base.with_suffix(".pdf")
+                    im.save(path, "PDF", resolution=g["px_per_inch"], quality=PDF_QUALITY, append=k > 1)
+                    if k == 1:
+                        out.append(path)
+                else:
+                    path = base.parent / f"{base.name} - part {k}.png"
+                    im.save(path, "PNG", optimize=True)
+                    out.append(path)
+            record(p, out)
+    manifest["updated"] = _iso(datetime.now())
+    mpath.write_text(json.dumps(manifest, indent=1))
+    report["seconds"] = round(time.monotonic() - t0, 1)
+    return report
+
+
+@mcp.tool(structured_output=False)
+def export_pages(page_ids: list[str] | None = None, notebook: str = "", section: str = "", since: str = "",
+                 all_pages: bool = False, limit: int = 50, offset: int = 0, format: str = "pdf", folder: str = "",
+                 one_file: bool = False, name: str = "", only_changed: bool = False, zoom: float = 1.5,
+                 version: int = 0, header: bool = True, ink: str = "color", pen_scale: float = 1.0) -> list:
+    """Saves pages as files for the user: PDF (one PDF page per letter-size part), PNG (one image
+    per part) or txt (typed text only). Runs on this Mac and never touches OneNote's files. Use it
+    when the user wants copies to keep, print, share or study from, or to back up recent work.
+    Which pages: page_ids (IDs or titles, "" for the page being written), and/or the filters
+    notebook, section and since as in list_pages (with page_ids they narrow them); with none of
+    these, all_pages=true is needed to export everything. limit (1 to 500, default 50) and offset page through the matches,
+    sorted by notebook, section and title.
+    folder: where to write (default ~/OneNote Exports), inside the home folder; files go in
+    notebook/section subfolders, named by page title. one_file=true puts every page in one PDF or
+    text file, named name (default "OneNote export <date and time>"). only_changed=true skips
+    pages unchanged since the last export to that folder with the same options (a
+    .onenote-export.json there remembers), so repeating an export is quick.
+    zoom (1 to 3, default 1.5: 150 px per inch), version, header, ink and pen_scale as in
+    get_page_image. Large exports take a while (about a second per part)."""
+    _check(limit=limit, offset=offset, format=format, zoom=zoom, version=version)
+    look = _look(header, ink, pen_scale)
+    if page_ids:
+        pages = []
+        for pid in page_ids:
+            _, page, info = _resolve(pid)
+            if page is None:
+                _fail(f"The page being written ({info.get('title')}) is not in the search index yet: pass its title later.")
+            if page not in pages:
+                pages.append(page)
+        if notebook or section or since:  # filters narrow named pages, as everywhere
+            allowed = {p.id for p in _select(notebook, section, since)[0]}
+            pages = [p for p in pages if p.id in allowed]
+    else:
+        if not (notebook or section or since or all_pages):
+            _fail("Say which pages: page_ids, or at least one of notebook, section or since, or all_pages=true.")
+        pages, _, _ = _select(notebook, section, since)
+        pages.sort(key=lambda p: (p.notebook, p.section, p.title))
+    shown, paging = _paged(pages, limit, offset)
+    out_folder = _export_folder(folder)
+    try:
+        report = _export_pages(shown, out_folder, format, one_file, name, only_changed, zoom, version, look)
+    except PermissionError as e:
+        _fail(f"macOS did not allow writing to {e.filename or out_folder}. Use another folder; the default "
+              f"~/OneNote Exports works.")
+    files = report.pop("written")
+    return _with_notice({"folder": str(out_folder), **paging, "files_written": len(files), "files": files[:50],
+                         **({"files_note": f"{len(files) - 50} more not listed"} if len(files) > 50 else {}),
+                         **report,
+                         "options": _options(format=format, one_file=one_file, only_changed=only_changed, zoom=zoom,
+                                             version=version, look=look)})
 
 
 def main() -> None:

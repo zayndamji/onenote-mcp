@@ -64,7 +64,7 @@ def test_list_search_text(snap):
     assert {h["title"] for h in server.search("gradient")[0]["results"]} == {"Fixture page", "Other page"}
     text = server.get_page_text(PAGE_GUID)[0]["text"]
     assert text == "Fixture page\ntyped note here"
-    assert server.recent_pages(1)[0]["pages"][0]["title"] == "Fixture page"
+    assert server.recent_pages(limit=1)[0]["pages"][0]["title"] == "Fixture page"
 
 
 def test_list_sections(snap):
@@ -108,7 +108,7 @@ def test_current_page_defaults_to_last_part(snap):
 
 def test_part_out_of_range_is_an_error(snap):
     beat(snap)
-    with pytest.raises(ToolError, match=r"^Part 9 does not exist: this page has 2 parts \(1 to 2\)\.$"):
+    with pytest.raises(ToolError, match=r"^Part 9 does not exist: this page has 2 parts \(1 to 2, or -1 to -2 from the end\)\.$"):
         server.get_page_image(PAGE_GUID, part=9)
     with pytest.raises(ToolError, match="does not exist"):
         server.get_page_image(PAGE_GUID, part=0)
@@ -117,7 +117,7 @@ def test_part_out_of_range_is_an_error(snap):
 def test_errors_carry_the_copier_notice(snap):
     with pytest.raises(ToolError) as e:
         server.get_page_image(PAGE_GUID, part=9)
-    assert str(e.value).startswith("NOTICE FOR CLAUDE") and str(e.value).endswith("(1 to 2).")
+    assert str(e.value).startswith("NOTICE FOR CLAUDE") and str(e.value).endswith("(1 to 2, or -1 to -2 from the end).")
 
 
 def test_several_parts_in_one_call(snap):
@@ -128,7 +128,7 @@ def test_several_parts_in_one_call(snap):
     assert isinstance(img1, Image) and isinstance(img2, Image) and set(meta["image_size"]) == {"1", "2"}
     meta, _, _, _, _ = server.get_page_image(PAGE_GUID, part=1, last_part=7)  # stops at the last part
     assert "Part 2 is the last part" in meta["note"]
-    with pytest.raises(ToolError, match="at least part"):
+    with pytest.raises(ToolError, match="must be at or after part"):
         server.get_page_image(PAGE_GUID, part=2, last_part=1)
     server.MAX_PARTS_PER_CALL = 1
     try:
@@ -191,27 +191,27 @@ def test_region_matches_the_part_image(snap):
     meta, img = server.get_page_image(PAGE_GUID, part=1)
     assert "get_page_region takes x, y as pixels of a part's image at zoom 1" in meta["region_coordinates"]
     full = PILImage.open(io.BytesIO(img.data)).convert("L")
-    rmeta, rimg = server.get_page_region(PAGE_GUID, 1, 100, 100, 160, 140, zoom=1)
+    rmeta, rimg = server.get_page_region(100, 100, 160, 140, page_id=PAGE_GUID, part=1, zoom=1)
     region = PILImage.open(io.BytesIO(rimg.data)).convert("L")
     assert rmeta["image_size"] == [60, 40] and region.size == (60, 40)
     # same pixels as the matching crop of the part image (antialiasing may differ by a little)
     assert min(region.get_flattened_data()) < 250  # the red fixture stroke (thin: very light pressure) is here
     diff = ImageChops.difference(region, full.crop((100, 100, 160, 140)))
     assert max(diff.get_flattened_data()) < 40
-    zmeta, zimg = server.get_page_region(PAGE_GUID, 1, 100, 100, 160, 140, zoom=3)
+    zmeta, zimg = server.get_page_region(100, 100, 160, 140, page_id=PAGE_GUID, part=1, zoom=3)
     assert PILImage.open(io.BytesIO(zimg.data)).size == (180, 120)
 
 
 def test_region_crosses_parts_and_is_checked(snap):
     beat(snap)
-    meta, _ = server.get_page_region(PAGE_GUID, 1, 0, 1050, 200, 1150)  # runs into part 2
+    meta, _ = server.get_page_region(0, 1050, 200, 1150, page_id=PAGE_GUID, part=1)  # runs into part 2
     assert meta["image_size"] == [400, 200]
-    assert "trimmed" in server.get_page_region(PAGE_GUID, 1, -50, 0, 100, 100)[0]["note"]
-    for args, message in [((1, 100, 100, 50, 200), "x2 > x1"), ((1, 5000, 0, 5100, 100), "outside the page"),
-                          ((1, 0, 0, 850, 1100, 3), "at most"), ((1, 0, 0, 10, 10, 5), "zoom must be from 1 to 3"),
-                          ((9, 0, 0, 10, 10), "Part 9 does not exist")]:
+    assert "trimmed" in server.get_page_region(-50, 0, 100, 100, page_id=PAGE_GUID, part=1)[0]["note"]
+    for (part, *box, zoom), message in [((1, 100, 100, 50, 200, 2), "x2 > x1"), ((1, 5000, 0, 5100, 100, 2), "outside the page"),
+                                        ((1, 0, 0, 850, 1100, 3), "at most"), ((1, 0, 0, 10, 10, 5), "zoom must be from 1 to 3"),
+                                        ((9, 0, 0, 10, 10, 2), "Part 9 does not exist")]:
         with pytest.raises(ToolError, match=message):
-            server.get_page_region(PAGE_GUID, *args)
+            server.get_page_region(*box, page_id=PAGE_GUID, part=part, zoom=zoom)
 
 def test_warns_when_the_index_has_a_later_edit_than_the_image(snap):
     beat(snap)
@@ -221,7 +221,7 @@ def test_warns_when_the_index_has_a_later_edit_than_the_image(snap):
     assert behind.startswith("This image may be missing the latest edit: the search index records an edit at ")
     assert "days after the newest part" in behind and "opened in OneNote on this Mac" in behind
     assert "behind_latest_edit" in server.get_page_overview(PAGE_GUID)[0]
-    assert "behind_latest_edit" in server.get_page_region(PAGE_GUID, 1, 0, 0, 100, 100)[0]
+    assert "behind_latest_edit" in server.get_page_region(0, 0, 100, 100, page_id=PAGE_GUID)[0]
     # a few seconds' lag between the cache and the index is normal
     from datetime import timedelta
     from types import SimpleNamespace
@@ -269,7 +269,7 @@ def test_versions_and_old_images(snap):
     cur = server.get_page_image(PAGE_GUID)[0]
     assert cur["version"] == "2 of 2" and "old_version" not in cur
     assert server.get_page_overview(PAGE_GUID, version=1)[0]["strokes"] == 2
-    assert server.get_page_region(PAGE_GUID, 1, 0, 0, 300, 300, version=1)[0]["version"] == "1 of 2"
+    assert server.get_page_region(0, 0, 300, 300, page_id=PAGE_GUID, version=1)[0]["version"] == "1 of 2"
     with pytest.raises(ToolError, match="No version 3 of this page"):
         server.get_page_image(PAGE_GUID, version=3)
 
@@ -295,18 +295,18 @@ def test_current_page_names_a_newer_page_not_in_the_cache(snap):
 
 def test_counts_and_coordinates_are_checked(snap):
     beat(snap)
-    for call, message in [(lambda: server.search("page", limit=0), "limit must be at least 1"),
-                          (lambda: server.recent_pages(limit=-1), "limit must be at least 1"),
+    for call, message in [(lambda: server.search("page", limit=0), "limit must be from 1 to 500"),
+                          (lambda: server.recent_pages(limit=-1), "limit must be from 1 to 500"),
                           (lambda: server.list_pages(offset=-1), "offset must be at least 0"),
-                          (lambda: server.get_page_versions(PAGE_GUID, limit=0), "limit must be at least 1"),
-                          (lambda: server.get_page_region(PAGE_GUID, 1, float("nan"), 0, 10, 10), "must be numbers")]:
+                          (lambda: server.get_page_versions(PAGE_GUID, limit=0), "limit must be from 1 to 500"),
+                          (lambda: server.get_page_region(float("nan"), 0, 10, 10, page_id=PAGE_GUID), "must be numbers")]:
         with pytest.raises(ToolError, match=message):
             call()
     side = server.MAX_REGION_SIDE
     server.MAX_REGION_SIDE = 500  # the fixture page is too small to go over 3000 px at zoom 1
     try:
         with pytest.raises(ToolError, match="even at zoom 1"):
-            server.get_page_region(PAGE_GUID, 1, 0, 0, 800, 1000, zoom=1)
+            server.get_page_region(0, 0, 800, 1000, page_id=PAGE_GUID, zoom=1)
     finally:
         server.MAX_REGION_SIDE = side
 
@@ -314,8 +314,8 @@ def test_counts_and_coordinates_are_checked(snap):
 @pytest.fixture
 def fast_watch(snap, monkeypatch):
     monkeypatch.setattr(server, "WATCH_POLL", 0.05)
-    monkeypatch.setattr(server, "QUIET_RANGE", (0.1, 600))
-    monkeypatch.setattr(server, "TIMEOUT_RANGE", (0.1, 900))
+    monkeypatch.setitem(server.BOUNDS, "quiet_seconds", (0.1, 600))
+    monkeypatch.setitem(server.BOUNDS, "timeout_seconds", (0.1, 900))
     monkeypatch.setattr(server, "max_per_minute", lambda: 6000)  # a copy every 10 ms
     beat(snap)
     return snap / "15.0" / "cache" / "00000010.bin"
@@ -389,3 +389,164 @@ def test_wait_for_edits_waits_at_least_one_copy_interval(fast_watch, monkeypatch
     monkeypatch.setattr(server, "max_per_minute", lambda: 6)  # a copy every 10 s
     out = server.wait_for_edits(PAGE_GUID, quiet_seconds=5, timeout_seconds=0.3)
     assert out[0]["quiet_seconds"] > 10 and "raised from 5" in out[0]["quiet_note"]
+
+
+# ---- consistent options ----------------------------------------------------------------------------
+
+def _png(img):
+    from PIL import Image as PILImage
+    import io
+    return PILImage.open(io.BytesIO(img.data)).convert("RGB")
+
+
+def test_pages_can_be_named_by_title_or_left_empty(snap):
+    beat(snap)
+    by_id = server.get_page_text(PAGE_GUID)[0]
+    assert server.get_page_text("fixture page")[0]["id"] == by_id["id"]  # exact title, any case
+    assert server.get_page_text("Fixture")[0]["id"] == by_id["id"]  # a unique part of a title
+    with pytest.raises(ToolError, match=r"2 pages match 'page'"):
+        server.get_page_text("page")
+    with pytest.raises(ToolError, match="No page titled"):
+        server.get_page_text("nothing like this")
+    # empty is the page being written, for every page tool
+    assert server.get_page_text()[0]["id"] == by_id["id"]
+    for call in (server.get_page_image, server.get_page_overview, server.get_page_versions, server.get_page_changes):
+        assert call()[0]["id"] == by_id["id"], call.__name__
+    assert server.get_page_region(0, 0, 100, 100)[0]["id"] == by_id["id"]
+
+
+def test_parts_count_from_the_end(snap):
+    beat(snap)
+    assert server.get_page_image(PAGE_GUID, part=-1)[0]["part"] == 2
+    assert server.get_page_image(PAGE_GUID, part=-2, last_part=-1)[0]["parts_shown"] == [1, 2]
+    assert server.current_page()[0]["part"] == 2 and server.current_page(part=1)[0]["part"] == 1
+    assert server.get_page_region(0, 0, 50, 50, page_id=PAGE_GUID, part=-1)[0]["part"] == 2
+    with pytest.raises(ToolError, match="Part 0 does not exist"):
+        server.get_page_image(PAGE_GUID, part=0)
+    with pytest.raises(ToolError, match="Part -3 does not exist"):
+        server.get_page_image(PAGE_GUID, part=-3)
+
+
+def test_drawing_options_apply_and_are_echoed(snap):
+    beat(snap)
+    meta, img = server.get_page_image(PAGE_GUID)
+    assert meta["options"] == {"zoom": 1.0, "version": 0, "look": {"header": True, "ink": "color", "pen_scale": 1.0}}
+    red = lambda im: sum(1 for r, g, b in im.get_flattened_data() if r - g > 40)  # the faint red stroke, antialiased
+    assert red(_png(img)) > 0  # the red fixture stroke
+    black = _png(server.get_page_image(PAGE_GUID, ink="black")[1])
+    assert red(black) == 0
+    bare = _png(server.get_page_image(PAGE_GUID, header=False)[1])
+    title = (90, 25, 300, 72)  # where the title and date are drawn (no fixture ink there)
+    assert min(sum(c) for c in _png(img).crop(title).get_flattened_data()) < 400
+    assert min(sum(c) for c in bare.crop(title).get_flattened_data()) > 700
+    assert bare.size == _png(img).size  # the layout keeps the header's room
+    dark = lambda im: sum(1 for c in im.get_flattened_data() if sum(c) < 300)
+    assert dark(_png(server.get_page_image(PAGE_GUID, pen_scale=3)[1])) > dark(_png(img))
+    for bad, message in (({"ink": "blue"}, "ink must be one of 'color', 'black'"),
+                         ({"pen_scale": 9}, "pen_scale must be from 0.25 to 4"),
+                         ({"zoom": float("nan")}, "zoom must be a number")):
+        with pytest.raises(ToolError, match=message):
+            server.get_page_image(PAGE_GUID, **bad)
+
+
+def test_overview_size_and_columns(snap):
+    beat(snap)
+    meta, img = server.get_page_overview(PAGE_GUID, max_side=500, columns=1)
+    assert max(_png(img).size) <= 500 and meta["columns"] == 1
+    assert server.get_page_overview(PAGE_GUID, columns=2)[0]["columns"] == 2
+    with pytest.raises(ToolError, match="max_side must be from 400 to 3000"):
+        server.get_page_overview(PAGE_GUID, max_side=100)
+
+
+def test_change_context_choices(snap, monkeypatch):
+    beat(snap)
+    since = "1980-01-01T00:40:00+00:00"
+    drawn = {}
+    real = server.render_window
+
+    def spy(strokes, *a, **k):
+        drawn["strokes"] = strokes
+        return real(strokes, *a, **k)
+    monkeypatch.setattr(server, "render_window", spy)
+    colours = {}
+    for c in ("grey", "hide", "color"):
+        server.get_page_changes(PAGE_GUID, since=since, context=c)
+        colours[c] = [st.color for st in drawn["strokes"]]
+    assert len(colours["hide"]) == 1  # only the new stroke
+    assert colours["grey"].count((205, 205, 205)) == 8 and (205, 205, 205) not in colours["color"]
+    with pytest.raises(ToolError, match="context must be one of 'grey', 'hide', 'color'"):
+        server.get_page_changes(PAGE_GUID, since=since, context="blur")
+
+
+def test_list_filters_and_paging_are_shared(snap):
+    beat(snap)
+    assert server.search("page", section="nothing")[0]["results"] == []
+    one = server.search("page", limit=1)[0]
+    assert one["shown"] == 1 and one["count"] == 2 and one["truncated"]
+    assert server.search("page", limit=1, offset=1)[0]["results"][0]["id"] != one["results"][0]["id"]
+    assert server.recent_pages(section="fixture", limit=1, offset=1)[0]["pages"][0]["title"] == "Other page"
+    assert server.list_pages(since="2023-11-14T22:18:00+00:00")[0]["count"] == 1
+    assert server.get_page_versions(PAGE_GUID, limit=1, offset=1)[0]["list"] == [
+        {"version": 1, "saved": server.get_page_versions(PAGE_GUID)[0]["list"][1]["saved"]}]
+    ranges = server.status()[0]["option_ranges"]
+    assert ranges["limit"] == [1, 500] and ranges["zoom"] == [1.0, 3.0]
+
+
+# ---- export ---------------------------------------------------------------------------------------
+
+@pytest.fixture
+def home(snap, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+    monkeypatch.setattr(server, "EXPORT_FOLDER", tmp_path / "home" / "OneNote Exports")
+    beat(snap)
+    return tmp_path / "home"
+
+
+def test_export_writes_pdf_png_and_text(home):
+    from PIL import Image as PILImage
+    out = server.export_pages(page_ids=[PAGE_GUID])[0]
+    pdf = home / "OneNote Exports" / "Fixture notebook" / "Fixture section" / "Fixture page.pdf"
+    assert out["files"] == [str(pdf)] and pdf.read_bytes()[:5] == b"%PDF-"
+    import re
+    assert re.findall(rb"/Count (\d+)", pdf.read_bytes())[-1] == b"2"  # one PDF page per part
+    png = server.export_pages(page_ids=["Fixture page"], format="png", folder="~/x")[0]
+    assert [p.rsplit("/", 1)[1] for p in png["files"]] == ["Fixture page - part 1.png", "Fixture page - part 2.png"]
+    txt = server.export_pages(section="fixture", format="txt", folder="~/t")[0]
+    assert txt["files_written"] == 2 and "typed note here" in (home / "t/Fixture notebook/Fixture section/Fixture page.txt").read_text()
+
+
+def test_export_one_file_and_only_changed(home):
+    first = server.export_pages(all_pages=True, one_file=True, name="all", only_changed=True)[0]
+    assert first["files"] == [str(home / "OneNote Exports" / "all.pdf")]
+    assert first["not_in_cache"] == ["Other page"]
+    again = server.export_pages(page_ids=[PAGE_GUID], only_changed=True)[0]
+    assert again["files_written"] == 1  # per-page export is a different output from the one file
+    again = server.export_pages(page_ids=[PAGE_GUID], only_changed=True)[0]
+    assert again["files_written"] == 0 and again["unchanged"] == 1
+    assert server.export_pages(page_ids=[PAGE_GUID], only_changed=True, zoom=2)[0]["files_written"] == 1  # new options
+
+
+def test_export_needs_a_choice_and_a_safe_folder(home):
+    with pytest.raises(ToolError, match="Say which pages"):
+        server.export_pages()
+    with pytest.raises(ToolError, match="inside the home folder"):
+        server.export_pages(page_ids=[PAGE_GUID], folder="/tmp/elsewhere")
+    with pytest.raises(ToolError, match="must not be inside OneNote's data or the copier's snapshot"):
+        server.export_pages(page_ids=[PAGE_GUID], folder="~/Library/Containers/com.microsoft.onenote.mac/x")
+    with pytest.raises(ToolError, match="one_file works with format"):
+        server.export_pages(page_ids=[PAGE_GUID], one_file=True, format="png")
+    with pytest.raises(ToolError, match="format must be one of 'pdf', 'png', 'txt'"):
+        server.export_pages(page_ids=[PAGE_GUID], format="docx")
+
+
+def test_export_command_line(home, capsys):
+    from onenote_mcp import export
+    assert export.main(["--page", "Fixture page", "--format", "txt"]) == 0
+    assert "1 file written to" in capsys.readouterr().out
+    assert export.main([]) == 1 and "Say which pages" in capsys.readouterr().err
+
+
+def test_export_filters_narrow_named_pages(home):
+    assert server.export_pages(page_ids=[PAGE_GUID], section="nothing")[0]["count"] == 0
+    assert server.export_pages(page_ids=[PAGE_GUID], section="fixture", format="txt")[0]["count"] == 1

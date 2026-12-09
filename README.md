@@ -46,7 +46,7 @@ It reads the files the OneNote for Mac app keeps on disk, read-only, and draws h
 | Copier option | What it does |
 | --- | --- |
 | `--once` | Copy one time and exit |
-| `--max-per-minute N` | Copy at most N times a minute while running (1 to 60, default 6) |
+| `--max-per-minute N` | Copy at most N times a minute while running (1 to 60, default 12: every 5 seconds) |
 
 ## Using it
 

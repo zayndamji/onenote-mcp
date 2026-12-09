@@ -40,7 +40,7 @@ let childMarker = "ONENOTE_COPIER_DISCLAIMED"
 
 struct Options {
     var once = false
-    var maxPerMinute = 6
+    var maxPerMinute = 12  // every 5 s
 }
 
 func parseOptions() -> Options {
@@ -63,7 +63,7 @@ func parseOptions() -> Options {
             Copies OneNote's search index databases to
               \(destRoot)
             and keeps them updated when OneNote changes them, at most N times a
-            minute (default 6). --once copies one time and exits. Ctrl+C stops.
+            minute (default 12, every 5 s). --once copies one time and exits. Ctrl+C stops.
             """)
             exit(0)
         default:

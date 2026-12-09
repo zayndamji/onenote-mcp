@@ -667,7 +667,7 @@ TIMEOUT_RANGE = (10, 900)  # s
 
 
 def _incomplete_warning() -> str:
-    per_min = max_per_minute() or 6
+    per_min = max_per_minute() or 12
     return (f"This may not show every edit. OneNote writes ink to its cache a little after it appears, the "
             f"copier copies at most {per_min} times a minute (every {60 / per_min:g} s), and ink written on "
             f"another device arrives only after it syncs. The newest strokes, or ones still being written, can "
@@ -707,7 +707,7 @@ def wait_for_edits(page_id: str = "", quiet_seconds: float = 20, timeout_seconds
                             "wait for. Ask the user to start it, then call again.")
     # A pause shorter than the copier's interval can fall between two copies while the user writes.
     asked = quiet_seconds
-    quiet_seconds = max(quiet_seconds, 60 / (max_per_minute() or 6) + WATCH_POLL)
+    quiet_seconds = max(quiet_seconds, 60 / (max_per_minute() or 12) + WATCH_POLL)
     started = datetime.now().astimezone()
     t0 = time.monotonic()
     deadline = t0 + timeout_seconds

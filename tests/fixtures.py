@@ -165,7 +165,7 @@ def make_cache_file(path: Path) -> None:
     path.write_bytes(h.finish())
 
 
-def make_small_page_file(path: Path, guid: str = PAGE_GUID) -> None:
+def make_small_page_file(path: Path, guid: str = PAGE_GUID, t: int = 700, saved: int | None = None) -> None:
     """A small page: every object, the page node included, is bare (no record headers) and
     found only through the short index form; the page node is known by PAGE_MARK."""
     g = uuid.UUID(guid).bytes_le
@@ -174,9 +174,9 @@ def make_small_page_file(path: Path, guid: str = PAGE_GUID) -> None:
     h.add(1, 0x120048, obj([], [(INKWIDTH, f32bits(75.0))]), header=False)
     h.add(10, 0x20047, obj([h.cid(1)], [(INKPATH, stroke_path([(1500, 1500), (2500, 1700)])), (STROKE_PROPS, None)]), header=False)
     h.add(20, 0x2003B, obj([h.cid(10)], [(INKSTROKES, 1)]), header=False)
-    h.add(30, 0x60014, obj([h.cid(20)], [(INKDATA, None), (LAST_MODIFIED, 700)]), header=False)
-    h.add(40, 0x6000C, obj([h.cid(30)], [(ELEMENT_CHILDREN, 1), (LAST_MODIFIED, 700)]), header=False)
-    h.add(60, JCID_PAGE, obj([h.cid(40)], [(ELEMENT_CHILDREN, 1), (PAGE_MARK, 0), (LAST_MODIFIED, 800)]), header=False)
+    h.add(30, 0x60014, obj([h.cid(20)], [(INKDATA, None), (LAST_MODIFIED, t)]), header=False)  # t: when written
+    h.add(40, 0x6000C, obj([h.cid(30)], [(ELEMENT_CHILDREN, 1), (LAST_MODIFIED, t)]), header=False)
+    h.add(60, JCID_PAGE, obj([h.cid(40)], [(ELEMENT_CHILDREN, 1), (PAGE_MARK, 0), (LAST_MODIFIED, t + 100 if saved is None else saved)]), header=False)
     path.write_bytes(h.finish())
 
 
@@ -246,4 +246,24 @@ def make_pasted_page(path: Path, singles: int = 3, total: int = 5) -> None:
         kids += [h.cid(30 + k), h.cid(60 + k)]
     h.add(90, 0x6000C, obj(kids, [(ELEMENT_CHILDREN, len(kids)), (LAST_MODIFIED, 500)]))
     h.add(None, JCID_PAGE, obj([h.cid(90)], [(ELEMENT_CHILDREN, 1), (LAST_MODIFIED, 600), (BLOB, b"p" * 1100)]))
+    path.write_bytes(h.finish())
+
+
+def make_damaged_copies_file(path: Path) -> None:
+    """One stroke whose newest copies are damaged, as in a file OneNote is still rewriting: its
+    stroke properties' newest copy has a width of 1.4e-45 and dimension entries made of other
+    bytes, and the stroke's newest copy spans 47 inches. The older copies are intact."""
+    g = uuid.UUID(PAGE_GUID).bytes_le
+    h = Heap(int.from_bytes(g[:3], "little"))
+    dims = (b"d" * 16 + struct.pack("<iiif", -2**31, 2**31 - 1, 2, 1000.0)) * 2
+    h.add(1, 0x120048, obj([], [(INKDIMENSIONS, dims), (INKWIDTH, f32bits(75.0))]))
+    h.add(10, 0x20047, obj([h.cid(1)], [(INKPATH, stroke_path([(1000, 1000), (1100, 1050), (1150, 1100)], pressure=False)),
+                                        (STROKE_PROPS, None)]))
+    h.add(20, 0x2003B, obj([h.cid(10)], [(INKSTROKES, 1)]))
+    h.add(30, 0x60014, obj([h.cid(20)], [(INKDATA, None), (LAST_MODIFIED, 100)]))  # no ink box to check against
+    h.add(40, 0x6000C, obj([h.cid(30)], [(ELEMENT_CHILDREN, 1), (LAST_MODIFIED, 100)]))
+    h.add(None, JCID_PAGE, obj([h.cid(40)], [(ELEMENT_CHILDREN, 1), (LAST_MODIFIED, 200), (BLOB, b"p" * 1100)]))
+    h.add(1, 0x120048, obj([], [(INKDIMENSIONS, struct.pack("<8I", *[0x1400349E] * 8) * 2), (INKWIDTH, 1)]))
+    h.add(10, 0x20047, obj([h.cid(1)], [(INKPATH, stroke_path([(1000, 1000), (120_000, 1050), (1150, 1100)], pressure=False)),
+                                        (STROKE_PROPS, None)]))
     path.write_bytes(h.finish())

@@ -290,11 +290,35 @@ def _settle_moves(strokes: list[Stroke], under: list[int | None], group: list[in
                 st.points = [(x + sx, y + sy) for x, y in st.points]
 
 
+MIN_WIDTH, MAX_WIDTH = 1.0, 5000.0  # 1/100 mm: a pen is 0.01 to 50 mm wide
+MAX_STROKE_SPAN = 76_200  # 1/100 mm (30 in): no handwritten stroke is longer; a damaged copy can be
+
+
+def _props_ok(props: dict) -> bool:
+    """Whether a stroke properties copy is intact: a plausible pen width, and dimension entries
+    whose range is not empty. A reused slot can parse as stroke properties with other bytes in
+    them (for example a width of 1.4e-45 and property IDs for dimensions)."""
+    w = props.get(INKWIDTH)
+    if isinstance(w, int) and not MIN_WIDTH <= _f32(w) <= MAX_WIDTH:
+        return False
+    d = props.get(INKDIMENSIONS)
+    if isinstance(d, bytes):
+        if not d or len(d) % 32:
+            return False
+        for k in range(len(d) // 32):
+            lo, hi = struct.unpack_from("<ii", d, 32 * k + 16)
+            if lo >= hi:
+                return False
+    return True
+
+
 def _stroke_props(ob: Obj, index: dict[int, set[int]], parsed: dict[int, Obj]) -> dict:
+    """The stroke's properties: its first link's newest intact copy."""
     if not ob.oids or not index.get(ob.oids[0]):
         return {}
     copies = [parsed[o] for o in sorted(index[ob.oids[0]], reverse=True)]
-    return next((c.props for c in copies if INKDIMENSIONS in c.props or INKWIDTH in c.props), copies[0].props)
+    pens = [c.props for c in copies if INKDIMENSIONS in c.props or INKWIDTH in c.props]
+    return next((p for p in pens if _props_ok(p)), pens[0] if pens else copies[0].props)
 
 
 NORMAL_PRESSURE = uuid.UUID("7307502d-f9f4-4e18-b3f2-2ce1b1a3610c").bytes_le  # ISF pressure GUID
@@ -335,6 +359,9 @@ def _stroke(ob: Obj, index: dict[int, set[int]], parsed: dict[int, Obj], box=Non
         if not all(x0 - s <= x <= x0 + w + s and y0 - s <= y <= y0 + h + s for x, y in points):
             return None
     elif any(abs(x) > MAX_COORD or abs(y) > MAX_COORD for x, y in points):
+        return None
+    xs, ys = [x for x, _ in points], [y for _, y in points]
+    if max(xs) - min(xs) > MAX_STROKE_SPAN or max(ys) - min(ys) > MAX_STROKE_SPAN:
         return None
     color = _colorref(sp[INKCOLOR]) if isinstance(sp.get(INKCOLOR), int) else (0, 0, 0)
     pressure = None

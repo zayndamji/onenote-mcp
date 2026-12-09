@@ -224,3 +224,11 @@ def test_pasted_ink_keeps_the_first_choice_on_weak_evidence(tmp_path):
     firsts = {s.points[0] for s in read_page(tmp_path / "p.bin").strokes}
     stale = (3075 + 1000 * 4 + PASTE_SHIFT[0] + LATER_DRAG[0], 3075 + PASTE_SHIFT[1] + LATER_DRAG[1])
     assert stale in firsts
+
+
+def test_damaged_newest_copies_of_pen_and_stroke_are_skipped(tmp_path):
+    from .fixtures import make_damaged_copies_file
+    make_damaged_copies_file(tmp_path / "p.bin")
+    [st] = read_page(tmp_path / "p.bin").strokes
+    assert st.width == 75.0  # not the damaged copy's 1.4e-45 (drawn as a pale hairline)
+    assert max(x for x, _ in st.points) == 1150  # not the damaged copy's 47-inch scribble

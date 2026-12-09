@@ -672,7 +672,8 @@ func run() -> Int32 {
 
     func endBurst() {
         guard let b = burst, let last = lastChange else { return }
-        event("writing", "\(hhmmss(burstStart))–\(hhmmss(last)) · \(plural(b.copies, "copy", "copies")) · "
+        let when = hhmmss(burstStart) == hhmmss(last) ? hhmmss(last) : "\(hhmmss(burstStart))–\(hhmmss(last))"
+        event("writing", "\(when) · \(plural(b.copies, "copy", "copies")) · "
               + "\(size(b.checked)) checked · \(size(b.written)) written"
               + (b.retries > 0 ? " · \(plural(b.retries, "retry", "retries"))" : ""))
         burst = nil

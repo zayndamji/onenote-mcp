@@ -12,6 +12,7 @@ It reads the files the OneNote for Mac app keeps on disk, read-only, and draws h
 - Shows a whole long page in one overview image, and close-ups of small writing
 - Shows the page you are writing on right now, within about 10 seconds of the app, or only what you wrote in the last few minutes
 - Shows earlier saved versions of a page, including work you erased
+- Lets the AI wait for you to write and pause, then see what you wrote, to follow along as you work
 - Tells the AI to ask you to start the copier when the copy is out of date
 
 ## Quick start
@@ -63,6 +64,7 @@ It reads the files the OneNote for Mac app keeps on disk, read-only, and draws h
 | `current_page` | The page you edited last, as a PNG; takes `zoom` too |
 | `get_page_changes` | Only the ink written since a time (default the last 15 minutes) on a page or the current page, with earlier ink greyed |
 | `get_page_versions` | A page's saved versions; pass `version` to the three image tools to see one |
+| `wait_for_edits` | Waits until you write on a page and then pause for `quiet_seconds`, and returns what you wrote; it may miss the newest strokes |
 
 Search also matches OneNote's handwriting recognition, which helps find pages but is often wrong, especially for maths. Handwriting is never turned into page text: the AI reads it from the page images.
 

@@ -309,3 +309,83 @@ def test_counts_and_coordinates_are_checked(snap):
             server.get_page_region(PAGE_GUID, 1, 0, 0, 800, 1000, zoom=1)
     finally:
         server.MAX_REGION_SIDE = side
+
+
+@pytest.fixture
+def fast_watch(snap, monkeypatch):
+    monkeypatch.setattr(server, "WATCH_POLL", 0.05)
+    monkeypatch.setattr(server, "QUIET_RANGE", (0.1, 600))
+    monkeypatch.setattr(server, "TIMEOUT_RANGE", (0.1, 900))
+    monkeypatch.setattr(server, "max_per_minute", lambda: 6000)  # a copy every 10 ms
+    beat(snap)
+    return snap / "15.0" / "cache" / "00000010.bin"
+
+
+def _now_1980() -> int:
+    return int(datetime.now(timezone.utc).timestamp()) - 315_532_800
+
+
+def _writer(path, edits: int, every: float):
+    """Stands in for the user: rewrites the page with a newer stroke time, edits times."""
+    import threading, time
+    from .fixtures import make_small_page_file
+
+    def run():
+        for _ in range(edits):
+            time.sleep(every)
+            now = _now_1980() + 1
+            make_small_page_file(path, t=now, saved=now)
+            beat(path.parents[2])
+    th = threading.Thread(target=run)
+    th.start()
+    return th
+
+
+def test_wait_for_edits_returns_after_the_user_pauses(fast_watch):
+    th = _writer(fast_watch, edits=1, every=0.3)
+    out = server.wait_for_edits(PAGE_GUID, quiet_seconds=0.5, timeout_seconds=20)
+    th.join()
+    meta = out[0]
+    assert "then paused for at least 0.5 s" in meta["result"] and meta["new_strokes"] == 1
+    assert meta["may_be_incomplete"].startswith("This may not show every edit.")
+    assert isinstance(out[-1], Image)
+    assert meta["waited_seconds"] < 10
+
+
+def test_wait_for_edits_times_out_without_edits_or_while_writing(fast_watch):
+    out = server.wait_for_edits(PAGE_GUID, quiet_seconds=0.5, timeout_seconds=0.5)
+    assert len(out) == 1 and out[0]["result"].startswith('No edits in') and "may_be_incomplete" in out[0]
+    th = _writer(fast_watch, edits=12, every=0.25)  # keeps writing past the timeout
+    out = server.wait_for_edits(PAGE_GUID, quiet_seconds=2, timeout_seconds=1.5)
+    th.join()
+    assert "was still writing when the wait ended" in out[0]["result"] and isinstance(out[-1], Image)
+
+
+def test_wait_for_edits_needs_the_copier_and_checks_its_arguments(snap):
+    out = server.wait_for_edits(PAGE_GUID, quiet_seconds=5, timeout_seconds=10)
+    assert out[0].startswith("NOTICE FOR CLAUDE") and "nothing to wait for" in out[1]
+    beat(snap)
+    with pytest.raises(ToolError, match="quiet_seconds must be from 5 to 600"):
+        server.wait_for_edits(PAGE_GUID, quiet_seconds=1)
+    with pytest.raises(ToolError, match="timeout_seconds must be from 10 to 900"):
+        server.wait_for_edits(PAGE_GUID, timeout_seconds=5000)
+
+
+def test_wait_for_edits_ends_when_an_edit_time_is_ahead_of_this_clock(fast_watch):
+    import threading, time
+    from .fixtures import make_small_page_file
+
+    def run():
+        time.sleep(0.3)
+        make_small_page_file(fast_watch, t=_now_1980() + 100, saved=_now_1980() + 100)  # another device's clock
+    th = threading.Thread(target=run)
+    th.start()
+    out = server.wait_for_edits(PAGE_GUID, quiet_seconds=0.5, timeout_seconds=20)
+    th.join()
+    assert "then paused" in out[0]["result"] and out[0]["waited_seconds"] < 10
+
+
+def test_wait_for_edits_waits_at_least_one_copy_interval(fast_watch, monkeypatch):
+    monkeypatch.setattr(server, "max_per_minute", lambda: 6)  # a copy every 10 s
+    out = server.wait_for_edits(PAGE_GUID, quiet_seconds=5, timeout_seconds=0.3)
+    assert out[0]["quiet_seconds"] > 10 and "raised from 5" in out[0]["quiet_note"]

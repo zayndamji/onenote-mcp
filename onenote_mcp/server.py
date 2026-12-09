@@ -7,6 +7,7 @@ import io
 import math
 import re
 import threading
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from PIL import Image as PILImage, ImageDraw
 from .cache import EPOCH_1980, CacheDir
 from .render import Header, _font, layout, render_part, render_window
 from .searchindex import Page, SearchIndex
-from .snapshot import copier_notice, copier_state, snapshot_dir, stale_warning, version_dir
+from .snapshot import copier_notice, copier_state, max_per_minute, snapshot_dir, stale_warning, version_dir
 
 INSTRUCTIONS = """Reads the user's Microsoft OneNote notebooks on this Mac, read-only and fully local.
 Most notes are handwritten on an iPad, so read pages as images: get_page_text only has titles and
@@ -25,7 +26,7 @@ typed text. search also matches OneNote's handwriting recognition, which finds p
 Typical flow: list_sections, list_pages, recent_pages or search to find a page ID; get_page_overview
 to see the whole page small; then get_page_image (part 1, 2, ...) to read it.
 current_page shows what the user is writing right now, and get_page_changes only what they wrote
-recently (since="15m"). get_page_versions lists a page's saved versions, and the image tools take
+recently (since="15m"). wait_for_edits waits for them to write and then pause, to follow along. get_page_versions lists a page's saved versions, and the image tools take
 version= to show an older one, erased work included. To read small writing, call get_page_region
 with a rectangle in pixels of the zoom 1 part image, and a zoom for its quality.
 If a result starts with a NOTICE FOR CLAUDE, relay it to the user. If an image result has
@@ -589,13 +590,21 @@ def get_page_changes(page_id: str = "", since: str = "15m", zoom: float = 1.5) -
     ink, message = _ink_or_message(f, info)
     if message:
         return message
-    info["title"] = info.get("title") or ink.title
+    return _changes_result(ink, page, info, after, zoom)
+
+
+def _changes_result(ink, page: Page | None, info: dict, after: datetime, zoom: float, extra: dict | None = None) -> list:
+    """get_page_changes' result: the ink changed since after, close up, other ink grey."""
+    info = {**info, "title": info.get("title") or ink.title, **(extra or {})}
     new = [st for st in ink.strokes if st.time and st.time >= after]
     if not new:
         times = [st.time for st in ink.strokes if st.time]
         latest = max(times) if times else None
+        changed = ink.last_edit and ink.last_edit >= after
         return _with_notice(_common_meta(ink, page=page, meta={**info, "since": _iso(after), "new_strokes": 0,
-                            "message": f"No ink on this page was written or changed since {_iso(after)}."
+                            "message": (f"No ink on this page was written since {_iso(after)}, but the page "
+                                        f"changed at {_iso(ink.last_edit)} (ink erased or moved, or typed text)."
+                                        if changed else f"No ink on this page was written or changed since {_iso(after)}.")
                                        + (f" The newest ink is from {_iso(latest)}." if latest else "")}))
     header = Header(info["title"], ink.created)
     g1 = _geometry(1.0)
@@ -649,6 +658,105 @@ def get_page_changes(page_id: str = "", since: str = "15m", zoom: float = 1.5) -
                          f"{len(new)} of {total} new strokes (from {meta['new_ink_from']}). The rest is in "
                          f"parts_with_new_ink: read those with get_page_image, or call again with a later since.")
     return _with_notice(_common_meta(ink, meta, page), Image(data=png, format="png"))
+
+
+WATCH_POLL = 2.0  # s between looks at the snapshot
+QUIET_RANGE = (5, 600)  # s
+TIMEOUT_RANGE = (10, 900)  # s
+
+
+def _incomplete_warning() -> str:
+    per_min = max_per_minute() or 6
+    return (f"This may not show every edit. OneNote writes ink to its cache a little after it appears, the "
+            f"copier copies at most {per_min} times a minute (every {60 / per_min:g} s), and ink written on "
+            f"another device arrives only after it syncs. The newest strokes, or ones still being written, can "
+            f"be missing: if they matter, call get_page_changes again in a little while, or check with the user.")
+
+
+def _watched(page_id: str) -> tuple[Path | None, Page | None, dict]:
+    if page_id:
+        page = _find_page(page_id)
+        return _cachedir().file_for_page(page.id), page, _page_info(page)
+    found = _current()
+    return found if found else (None, None, {})
+
+
+@mcp.tool(structured_output=False)
+def wait_for_edits(page_id: str = "", quiet_seconds: float = 20, timeout_seconds: float = 120, zoom: float = 1.5) -> list:
+    """Waits for the user to write, then for them to stop, and returns what they wrote: use it to
+    follow along while they work (checking each step of a problem, say) without polling.
+    It waits until ink on the page changes after this call starts, then until the user has not
+    edited for quiet_seconds (5 to 600, default 20; raised to the copier's copy interval plus a
+    little when shorter): no new edit seen for that long and the newest edit at least that old. Then it returns the change like get_page_changes (new ink in
+    its colours, earlier ink grey), since the moment this call started.
+    page_id: the page to watch; empty (default) follows whichever page the user is writing on.
+    timeout_seconds (10 to 900, default 120): the longest it waits. It returns then with what it
+    has, saying whether the user was still writing or nothing changed; call it again to keep
+    watching. The result always says it may not have every edit (copy and sync delays). It
+    returns at once if the copier is not running, since no edits can arrive then."""
+    _check_zoom(zoom)
+    if not QUIET_RANGE[0] <= quiet_seconds <= QUIET_RANGE[1]:
+        _fail(f"quiet_seconds must be from {QUIET_RANGE[0]} to {QUIET_RANGE[1]}.")
+    if not TIMEOUT_RANGE[0] <= timeout_seconds <= TIMEOUT_RANGE[1]:
+        _fail(f"timeout_seconds must be from {TIMEOUT_RANGE[0]} to {TIMEOUT_RANGE[1]}.")
+    if not copier_state()["running"]:
+        return _with_notice("The copier is not running, so no new edits can reach the snapshot: nothing to "
+                            "wait for. Ask the user to start it, then call again.")
+    # A pause shorter than the copier's interval can fall between two copies while the user writes.
+    asked = quiet_seconds
+    quiet_seconds = max(quiet_seconds, 60 / (max_per_minute() or 6) + WATCH_POLL)
+    started = datetime.now().astimezone()
+    t0 = time.monotonic()
+    deadline = t0 + timeout_seconds
+    seen_edit: datetime | None = None   # the newest edit time seen so far
+    changed_at: float | None = None     # when (monotonic) a newer edit was last seen
+    watched = None  # (file, page, info) where the newest edit was seen
+    while True:
+        f, page, info = _watched(page_id)
+        ink = None
+        if f is not None:
+            try:
+                ink = _cachedir().page(f)
+            except FileNotFoundError:  # moved out of cache/tmp: look again
+                pass
+        if ink is not None:
+            times = [st.time for st in ink.strokes if st.time] + ([ink.last_edit] if ink.last_edit else [])
+            newest = max(times) if times else None
+            if newest and newest >= started and (seen_edit is None or newest > seen_edit
+                                                 or (watched and f != watched[0])):
+                seen_edit, changed_at, watched = newest, time.monotonic(), (f, page, info)
+        now_wall = datetime.now().astimezone()
+        # An edit time ahead of this Mac's clock (another device's) says nothing about the pause:
+        # then only the time since a new edit was last seen counts.
+        quiet_for = None if changed_at is None else min(
+            time.monotonic() - changed_at,
+            (now_wall - seen_edit).total_seconds() if seen_edit <= now_wall else float("inf"))
+        timed_out = time.monotonic() >= deadline
+        if quiet_for is not None and quiet_for >= quiet_seconds or timed_out:
+            break
+        time.sleep(max(0.0, min(WATCH_POLL, deadline - time.monotonic())))
+    waited = round(time.monotonic() - t0)
+    status = {"watched_since": _iso(started), "waited_seconds": waited, "quiet_seconds": quiet_seconds,
+              "may_be_incomplete": _incomplete_warning()}
+    if quiet_seconds > asked:
+        status["quiet_note"] = (f"quiet_seconds was raised from {asked:g} to {quiet_seconds:g}: a shorter pause "
+                                f"can fall between two of the copier's copies while the user is still writing.")
+    if seen_edit is None:
+        status["result"] = (f"No edits in {waited} s on " + (f"\"{info.get('title')}\"" if page_id else "any page")
+                            + ". Call again to keep watching.")
+        return _with_notice(status)
+    if quiet_for is not None and quiet_for >= quiet_seconds:
+        status["result"] = (f"The user edited, then paused for at least {quiet_seconds:g} s (last edit "
+                            f"{_iso(seen_edit)}).")
+    else:
+        status["result"] = (f"The user was still writing when the wait ended after {waited} s (last edit "
+                            f"{_iso(seen_edit)}): this shows their work so far. Call again to see the rest.")
+    f, page, info = watched
+    try:
+        ink = _cachedir().page(f)
+    except FileNotFoundError:
+        _fail("OneNote just moved the page's cache file (out of its tmp folder). Call again.")
+    return _changes_result(ink, page, info, started, zoom, status)
 
 
 @mcp.tool(structured_output=False)

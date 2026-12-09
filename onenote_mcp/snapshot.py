@@ -55,6 +55,15 @@ STOP_REASONS = {"SIGINT": "was stopped with Ctrl+C", "SIGHUP": "stopped because 
                 "SIGTERM": "was asked to quit"}
 
 
+def max_per_minute(root: Path | None = None) -> int | None:
+    """The running copier's --max-per-minute, from its heartbeat."""
+    try:
+        v = json.loads(((root or snapshot_dir()) / "heartbeat.json").read_text()).get("maxPerMinute")
+    except (OSError, ValueError):
+        return None
+    return v if isinstance(v, int) and v > 0 else None
+
+
 def copier_state(root: Path | None = None) -> dict:
     """running, last_copy (ISO time or None), last_copy_ago, and reason (why it is not running)."""
     root = root or snapshot_dir()

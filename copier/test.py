@@ -64,6 +64,9 @@ def main():
     (source / cache_rel).parent.mkdir(parents=True)
     (source / cache_rel).write_bytes(b"first version" * 100)
     (source / cache_rel.parent / "header").write_bytes(b"h" * 72)
+    big_rel = Path("15.0/cache/00000003.bin")  # a big page, changed in one place later
+    big = bytearray(os.urandom(1 << 20))
+    (source / big_rel).write_bytes(big)
     tmp_rel = Path("15.0/cache/tmp/00000002.bin")  # a page OneNote is still writing
     (source / tmp_rel).parent.mkdir()
     (source / tmp_rel).write_bytes(b"new page" * 100)
@@ -98,6 +101,9 @@ def main():
         assert wait_for(lambda: (dest / cache_rel).read_bytes() == b"second version" * 100), "cache change not copied"
         (source / cache_rel.parent / "header").unlink()
         assert wait_for(lambda: not (dest / cache_rel.parent / "header").exists()), "deleted cache file kept"
+        big[700_000] ^= 0xFF  # one byte, in one 64 KB block
+        (source / big_rel).write_bytes(big)
+        assert wait_for(lambda: (dest / big_rel).read_bytes() == bytes(big)), "big file change not copied"
         (source / tmp_rel).write_bytes(b"new page, more ink" * 100)
         assert wait_for(lambda: (dest / tmp_rel).read_bytes() == b"new page, more ink" * 100), "cache/tmp change not copied"
         (source / tmp_rel).rename(source / "15.0/cache/00000002.bin")  # OneNote moves it into cache
@@ -114,6 +120,7 @@ def main():
     stop = json.loads((dest / "stopped.json").read_text())
     assert stop["signal"] == "SIGINT" and stop["time"], stop
     assert stdout.count("copied 1 database") >= 2, stdout
+    assert "copied 1 cache file, 1 MB, wrote 66 KB (changed blocks only)" in stdout, stdout  # one 64 KB block
 
     # Missing source folder: clear message, exit 1.
     out = subprocess.run([str(exe), "--once"], capture_output=True, text=True, timeout=30,

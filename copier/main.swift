@@ -213,8 +213,51 @@ func fileStamp(_ path: String) -> String? {
 
 struct CacheCopy {
     var copied = 0
-    var bytes: Int64 = 0
+    var bytes: Int64 = 0    // size of the files that changed
+    var written: Int64 = 0  // bytes actually written (only changed blocks)
     var failed = 0
+}
+
+// MARK: - Writing only what changed
+
+let blockSize = 65_536
+
+// Puts `data` at `dst`, writing only the blocks that differ from the copy already there: clone
+// the copy (APFS copy-on-write: the clone shares its blocks, so it costs no data writes),
+// overwrite the changed blocks in the clone, set its length, and rename it over the copy, so a
+// reader always sees a whole old or a whole new file. Falls back to writing the whole file when
+// there is no copy yet or the volume can't clone. Returns the bytes written.
+func writeChanged(_ data: Data, to dst: String) throws -> Int64 {
+    let tmp = dst + ".partial"
+    unlink(tmp)
+    func whole() throws -> Int64 {
+        try data.write(to: URL(fileURLWithPath: dst), options: .atomic)
+        return Int64(data.count)
+    }
+    guard !data.isEmpty, let old = FileManager.default.contents(atPath: dst), !old.isEmpty,
+          clonefile(dst, tmp, 0) == 0 else { return try whole() }
+    let fd = open(tmp, O_WRONLY)
+    guard fd >= 0 else { unlink(tmp); return try whole() }
+    var written: Int64 = 0
+    var ok = true
+    data.withUnsafeBytes { (new: UnsafeRawBufferPointer) in
+        old.withUnsafeBytes { (prev: UnsafeRawBufferPointer) in
+            var off = 0
+            while off < new.count {
+                let n = min(blockSize, new.count - off)
+                let same = off + n <= prev.count && memcmp(new.baseAddress! + off, prev.baseAddress! + off, n) == 0
+                if !same {
+                    if pwrite(fd, new.baseAddress! + off, n, off_t(off)) != n { ok = false; break }
+                    written += Int64(n)
+                }
+                off += n
+            }
+        }
+    }
+    if ok && ftruncate(fd, off_t(data.count)) != 0 { ok = false }
+    if close(fd) != 0 { ok = false }
+    guard ok, rename(tmp, dst) == 0 else { unlink(tmp); return try whole() }
+    return written
 }
 
 // Copies cache files whose size or modification time changed since `done`, and removes copies
@@ -234,7 +277,7 @@ func syncCache(_ files: [String], done: inout [String: String]) -> CacheCopy {
                 let dst = destRoot + "/" + rel
                 do {
                     try fm.createDirectory(atPath: (dst as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-                    try data.write(to: URL(fileURLWithPath: dst), options: .atomic)
+                    result.written += try writeChanged(data, to: dst)
                     ok = true
                     result.bytes += Int64(data.count)
                 } catch {
@@ -302,7 +345,8 @@ func signature(of databases: [String]) -> String {
 
 struct CopyResult {
     let rel: String
-    let bytes: Int64
+    let bytes: Int64    // the copy's size
+    let written: Int64  // bytes actually written (only changed blocks)
     let sourceModified: Date
 }
 
@@ -314,15 +358,14 @@ func sqliteMessage(_ db: OpaquePointer?) -> String {
     db.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "unknown SQLite error"
 }
 
-// A consistent copy through SQLite's online backup, so changes still in the
-// WAL file are included. The source is opened read-only.
+// A consistent copy through SQLite's online backup, so changes still in the WAL file are
+// included. The source is opened read-only. The backup goes into memory, and only the blocks
+// that differ from the previous copy are written (writeChanged).
 func copyDatabase(_ rel: String) throws -> CopyResult {
     let src = sourceRoot + "/" + rel
     let dst = destRoot + "/" + rel
-    let tmp = dst + ".partial"
     let fm = FileManager.default
     try fm.createDirectory(atPath: (dst as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-    unlink(tmp)
 
     var source: OpaquePointer?
     let uri = URL(fileURLWithPath: src).absoluteString + "?mode=ro"
@@ -333,16 +376,15 @@ func copyDatabase(_ rel: String) throws -> CopyResult {
     defer { sqlite3_close(source) }
     sqlite3_busy_timeout(source, 5000)
 
-    var dest: OpaquePointer?
-    guard sqlite3_open_v2(tmp, &dest, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK else {
-        defer { sqlite3_close(dest) }
-        throw CopyFailure(message: "can't create the copy of \(rel): \(sqliteMessage(dest))")
+    var mem: OpaquePointer?
+    guard sqlite3_open(":memory:", &mem) == SQLITE_OK else {
+        defer { sqlite3_close(mem) }
+        throw CopyFailure(message: "can't open a database in memory for \(rel): \(sqliteMessage(mem))")
     }
-    var destClosed = false
-    defer { if !destClosed { sqlite3_close(dest) }; unlink(tmp) }
+    defer { sqlite3_close(mem) }
 
-    guard let backup = sqlite3_backup_init(dest, "main", source, "main") else {
-        throw CopyFailure(message: "can't start copying \(rel): \(sqliteMessage(dest))")
+    guard let backup = sqlite3_backup_init(mem, "main", source, "main") else {
+        throw CopyFailure(message: "can't start copying \(rel): \(sqliteMessage(mem))")
     }
     var rc: Int32 = SQLITE_OK
     var busyTries = 0
@@ -355,25 +397,30 @@ func copyDatabase(_ rel: String) throws -> CopyResult {
     } while (rc == SQLITE_OK || rc == SQLITE_BUSY || rc == SQLITE_LOCKED) && busyTries < 50
     sqlite3_backup_finish(backup)
     guard rc == SQLITE_DONE else {
-        throw CopyFailure(message: "copying \(rel) failed: \(rc == SQLITE_BUSY ? "OneNote kept it locked" : sqliteMessage(dest))")
+        throw CopyFailure(message: "copying \(rel) failed: \(rc == SQLITE_BUSY ? "OneNote kept it locked" : sqliteMessage(mem))")
     }
 
-    // A plain single-file database, so readers never need -wal or -shm files.
-    sqlite3_exec(dest, "PRAGMA journal_mode=DELETE", nil, nil, nil)
-    sqlite3_close(dest)
-    destClosed = true
-
-    guard rename(tmp, dst) == 0 else {
-        throw CopyFailure(message: "can't move the copy of \(rel) into place: \(String(cString: strerror(errno)))")
+    var size: sqlite3_int64 = 0
+    guard let bytes = sqlite3_serialize(mem, "main", &size, 0) else {
+        throw CopyFailure(message: "can't read back the copy of \(rel): \(sqliteMessage(mem))")
     }
-    let attrs = try fm.attributesOfItem(atPath: dst)
+    var data = Data(bytes: bytes, count: Int(size))
+    sqlite3_free(bytes)
+    // A plain single-file database, so readers never need -wal or -shm files: header bytes 18
+    // and 19 (file format write and read versions) are 1 for a rollback journal, 2 for WAL.
+    if data.count > 19 {
+        data[18] = 1
+        data[19] = 1
+    }
+    let written = try writeChanged(data, to: dst)
+
     var modified = (try? fm.attributesOfItem(atPath: src)[.modificationDate] as? Date) ?? Date.distantPast
     for suffix in ["-wal", "-journal"] {
         if let date = try? fm.attributesOfItem(atPath: src + suffix)[.modificationDate] as? Date, date > modified {
             modified = date
         }
     }
-    return CopyResult(rel: rel, bytes: (attrs[.size] as? NSNumber)?.int64Value ?? 0, sourceModified: modified)
+    return CopyResult(rel: rel, bytes: Int64(data.count), written: written, sourceModified: modified)
 }
 
 let iso: ISO8601DateFormatter = {
@@ -423,9 +470,11 @@ func copyAll(_ databases: [String]) -> Bool {
             ok = false
         }
         let bytes = results.reduce(Int64(0)) { $0 + $1.bytes }
+        let written = results.reduce(Int64(0)) { $0 + $1.written }
         let ms = Int(Date().timeIntervalSince(start) * 1000)
         let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-        print("\(timestamp()) copied \(results.count) database\(results.count == 1 ? "" : "s"), \(size), \(ms) ms")
+        let wrote = ByteCountFormatter.string(fromByteCount: written, countStyle: .file)
+        print("\(timestamp()) copied \(results.count) database\(results.count == 1 ? "" : "s"), \(size), wrote \(wrote), \(ms) ms")
     }
     return ok
 }
@@ -475,7 +524,8 @@ func run() -> Int32 {
     func reportCache(_ r: CacheCopy) {
         if r.copied > 0 {
             let size = ByteCountFormatter.string(fromByteCount: r.bytes, countStyle: .file)
-            print("\(timestamp()) copied \(r.copied) cache file\(r.copied == 1 ? "" : "s"), \(size)")
+            let wrote = ByteCountFormatter.string(fromByteCount: r.written, countStyle: .file)
+            print("\(timestamp()) copied \(r.copied) cache file\(r.copied == 1 ? "" : "s"), \(size), wrote \(wrote) (changed blocks only)")
         }
         if r.failed > 0 {
             fputs("\(timestamp()) \(r.failed) cache file\(r.failed == 1 ? "" : "s") kept changing while being copied; will retry\n", stderr)

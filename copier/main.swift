@@ -356,9 +356,11 @@ func writeChanged(_ data: Data, to dst: String) throws -> Int64 {
 func syncCache(_ files: [String], done: inout [String: String]) -> CacheCopy {
     var result = CacheCopy()
     let fm = FileManager.default
-    for rel in files {
+    // Each file's buffers are freed when its pool drains: this program has no run loop, so
+    // without a pool they would stay until it exits (tens of MB per copy of a large page).
+    for rel in files { autoreleasepool {
         let src = sourceRoot + "/" + rel
-        guard let before = fileStamp(src), done[rel] != before else { continue }
+        guard let before = fileStamp(src), done[rel] != before else { return }
         var ok = false
         var stamp = before
         for _ in 0..<3 {
@@ -384,7 +386,7 @@ func syncCache(_ files: [String], done: inout [String: String]) -> CacheCopy {
         } else {
             result.failed += 1
         }
-    }
+    } }
     let present = Set(files)
     for rel in done.keys where !present.contains(rel) {
         try? fm.removeItem(atPath: destRoot + "/" + rel)
@@ -548,7 +550,7 @@ func copyAll(_ databases: [String]) -> (ok: Bool, count: Int, checked: Int64, wr
     let start = Date()
     var results: [CopyResult] = []
     var ok = true
-    for rel in databases {
+    for rel in databases { autoreleasepool {
         do {
             results.append(try copyDatabase(rel))
         } catch let failure as CopyFailure {
@@ -558,7 +560,7 @@ func copyAll(_ databases: [String]) -> (ok: Bool, count: Int, checked: Int64, wr
             errorEvent("\(rel): \(error.localizedDescription)")
             ok = false
         }
-    }
+    } }
     if !results.isEmpty {
         do { try writeManifest(results, copiedAt: start) } catch {
             errorEvent("can't write manifest.json: \(error.localizedDescription)")
@@ -590,6 +592,8 @@ func explain(_ problem: SourceProblem) {
 }
 
 let burstGap: TimeInterval = 60  // a minute without changes ends a burst of writing
+let copyingShown: TimeInterval = 0.5  // the status line's "↻ copying…", at least (terminal only)
+let copiedShown: TimeInterval = 1     // then "✓ copied ...", before the resting "· watching" line
 
 func run() -> Int32 {
     let opts = parseOptions()
@@ -650,7 +654,8 @@ func run() -> Int32 {
         burst = nil
     }
 
-    while stopRequested == 0 {
+    var copiedShownUntil = Date.distantPast  // "✓ copied" stays up this long, then the resting line
+    while stopRequested == 0 { autoreleasepool {
         if Date().timeIntervalSince(lastBeat) >= 5 {
             writeHeartbeat(maxPerMinute: opts.maxPerMinute, run: run, lastChange: lastChange)
             lastBeat = Date()
@@ -670,6 +675,7 @@ func run() -> Int32 {
                 || cacheDone.count != cacheFiles.count
             if (dbChanged || cacheChanged) && Date().timeIntervalSince(lastCopy) >= every {
                 lastCopy = Date()
+                live("↻ copying…")
                 var pass = Totals(copies: 1)
                 var dbs = 0, files = 0
                 if dbChanged {
@@ -697,23 +703,32 @@ func run() -> Int32 {
                     if opts.verbose { event("copy", "\(summary) · \(ms) ms") }
                 }
                 run.copies += 1; run.checked += pass.checked; run.written += pass.written; run.retries += pass.retries
+                if isTTY {
+                    // A copy takes milliseconds: hold "copying" half a second so it can be seen, then
+                    // show what was copied for a second.
+                    let held = Date().timeIntervalSince(lastCopy)
+                    if held < copyingShown { usleep(useconds_t((copyingShown - held) * 1_000_000)) }
+                    live("✓ copied \(hhmmss(lastCopy))  \(summary) · \(ms) ms")
+                    copiedShownUntil = Date().addingTimeInterval(copiedShown)
+                }
             }
         }
         if let last = lastChange, burst != nil, Date().timeIntervalSince(last) >= burstGap { endBurst() }
-        if isTTY {
+        if isTTY && ready && Date() >= copiedShownUntil {
             let total = "this run: \(plural(run.copies, "copy", "copies")), \(size(run.written)) written"
             if let last = lastChange {
-                let ago = Date().timeIntervalSince(last)
-                live(burst != nil && ago < Double(every) * 2 + 2
-                     ? "↻ copying  last \(hhmmss(last))  ·  \(total)"
-                     : "✓ up to date  last change \(hhmmss(last)) (\(span(ago)) ago)  ·  \(total)")
-            } else if ready {
-                live("✓ up to date  no changes yet  ·  \(total)")
+                live("· watching  last copy \(hhmmss(last)) (\(span(Date().timeIntervalSince(last))) ago)  ·  \(total)")
+            } else {
+                live("· watching  no changes yet  ·  \(total)")
             }
         }
-        // Check for changes about once a second, and for Ctrl+C more often.
-        for _ in 0..<4 where stopRequested == 0 { usleep(250_000) }
-    }
+        // Check for changes about once a second, for Ctrl+C more often, and wake early when "✓ copied"
+        // has been up long enough to give way to the resting line.
+        for _ in 0..<4 where stopRequested == 0 {
+            usleep(250_000)
+            if isTTY && liveText.hasPrefix("✓ copied") && Date() >= copiedShownUntil { break }
+        }
+    } }
     endBurst()
     flushErrorRepeats()
     clearLive()

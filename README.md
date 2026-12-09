@@ -59,10 +59,10 @@ onenote-copier  every 5 s → ~/Library/Application Support/OneNote MCP/snapshot
 10:00:02  ready    2 databases + 120 files · 90 MB checked · 0 B written · 0.6 s
 10:14:30  writing  10:00:07–10:13:30 · 40 copies · 600 MB checked · 1.2 MB written
 10:30:12  stopped  Ctrl+C · ran 30 min · 42 copies · 1.3 MB written
-✓ up to date  last change 10:13:30 (16 min ago)  ·  this run: 42 copies, 1.3 MB written
+· watching  last copy 10:13:30 (16 min ago)  ·  this run: 42 copies, 1.3 MB written
 ```
 
-"checked" is what it read and compared, "written" what reached the disk. A `writing` line sums up each burst of edits once a minute passes without changes. Errors print once, with repeats counted.
+The status line shows `↻ copying…` for half a second, then `✓ copied` with the copy's numbers and duration for a second, then `· watching` again. "checked" is what it read and compared, "written" what reached the disk. A `writing` line sums up each burst of edits once a minute passes without changes. Errors print once, with repeats counted.
 
 ## Using it
 

@@ -86,6 +86,9 @@ def main():
     assert (dest / tmp_rel).read_bytes() == b"new page" * 100, "cache/tmp not copied"
     assert not (dest / "heartbeat.json").exists(), "--once writes no heartbeat"
 
+    # A second --once finds every file the same as its copy: nothing is written.
+    out_once_again = subprocess.run([str(exe), "--once"], env=env, capture_output=True, text=True, timeout=30).stdout
+
     # Loop: copies at start, picks up a change, then stops cleanly on Ctrl+C sent to the parent.
     copy.unlink()
     (dest / "stopped.json").write_text('{"signal": "SIGINT", "time": "old"}')  # from an earlier run
@@ -119,8 +122,9 @@ def main():
     assert not (dest / "heartbeat.json").exists(), "heartbeat left behind after stopping"
     stop = json.loads((dest / "stopped.json").read_text())
     assert stop["signal"] == "SIGINT" and stop["time"], stop
-    assert stdout.count("copied 1 database") >= 2, stdout
-    assert "copied 1 cache file, 1 MB, wrote 66 KB (changed blocks only)" in stdout, stdout  # one 64 KB block
+    assert stdout.count("checked 1 database") >= 2, stdout
+    assert "checked 1 cache file (1 MB), wrote 66 KB (only the changed blocks)" in stdout, stdout  # one 64 KB block
+    assert "wrote nothing (no blocks changed)" in out_once_again, out_once_again
 
     # Missing source folder: clear message, exit 1.
     out = subprocess.run([str(exe), "--once"], capture_output=True, text=True, timeout=30,

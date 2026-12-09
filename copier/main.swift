@@ -220,6 +220,12 @@ struct CacheCopy {
 
 // MARK: - Writing only what changed
 
+// "wrote 192 KB (only the changed blocks)", or "wrote nothing (no blocks changed)".
+func wroteText(_ bytes: Int64) -> String {
+    bytes == 0 ? "wrote nothing (no blocks changed)"
+        : "wrote \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) (only the changed blocks)"
+}
+
 let blockSize = 65_536
 
 // Puts `data` at `dst`, writing only the blocks that differ from the copy already there: clone
@@ -473,8 +479,7 @@ func copyAll(_ databases: [String]) -> Bool {
         let written = results.reduce(Int64(0)) { $0 + $1.written }
         let ms = Int(Date().timeIntervalSince(start) * 1000)
         let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-        let wrote = ByteCountFormatter.string(fromByteCount: written, countStyle: .file)
-        print("\(timestamp()) copied \(results.count) database\(results.count == 1 ? "" : "s"), \(size), wrote \(wrote), \(ms) ms")
+        print("\(timestamp()) checked \(results.count) database\(results.count == 1 ? "" : "s") (\(size)), \(wroteText(written)), \(ms) ms")
     }
     return ok
 }
@@ -524,8 +529,7 @@ func run() -> Int32 {
     func reportCache(_ r: CacheCopy) {
         if r.copied > 0 {
             let size = ByteCountFormatter.string(fromByteCount: r.bytes, countStyle: .file)
-            let wrote = ByteCountFormatter.string(fromByteCount: r.written, countStyle: .file)
-            print("\(timestamp()) copied \(r.copied) cache file\(r.copied == 1 ? "" : "s"), \(size), wrote \(wrote) (changed blocks only)")
+            print("\(timestamp()) checked \(r.copied) cache file\(r.copied == 1 ? "" : "s") (\(size)), \(wroteText(r.written))")
         }
         if r.failed > 0 {
             fputs("\(timestamp()) \(r.failed) cache file\(r.failed == 1 ? "" : "s") kept changing while being copied; will retry\n", stderr)

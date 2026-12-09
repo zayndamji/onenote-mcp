@@ -62,7 +62,7 @@ onenote-copier  every 5 s → ~/Library/Application Support/OneNote MCP/snapshot
 · watching  last copy 10:13:30 (16 min ago)  ·  this run: 42 copies, 1.3 MB written
 ```
 
-The status line shows `↻ copying…` for half a second, then `✓ copied` with the copy's numbers and duration for a second, then `· watching` again. "checked" is what it read and compared, "written" what reached the disk. A `writing` line sums up each burst of edits once a minute passes without changes. Errors print once, with repeats counted. Only new page or search-index content counts as a copy: OneNote rewrites a few bookkeeping files (no pages in them) every few seconds while it is open, and the copier copies those at most once a minute, quietly, and leaves files that did not really change untouched.
+The status line shows `↻ copying…` for half a second, then `✓ copied` with the copy's numbers and duration for a second, then `· watching` again. "checked" is what it read and compared, "written" what reached the disk. A `writing` line sums up each burst of edits once a minute passes without changes. Errors print once, with repeats counted. Only new page or search-index content counts as a copy: OneNote rewrites a few bookkeeping files (no pages in them) every few seconds while it is open, and the copier copies those at most once a minute, quietly, and leaves files that did not really change untouched. One copier runs at a time: a second one stops with an error. When it starts, it removes copies of files OneNote deleted while it was stopped.
 
 ## Using it
 
@@ -124,7 +124,7 @@ If the search index records a later edit than anything the page cache gives, ima
 
 ## How it works
 
-- The copier copies OneNote's search databases through SQLite's backup API from a read-only connection, and copies each changed cache file, including `cache/tmp`, where OneNote keeps the page you are writing. It writes only the 64 KB blocks that changed, into an APFS clone of the previous copy that then replaces it, so readers never see a half-written file. It never changes OneNote's files.
+- The copier copies OneNote's search databases through SQLite's backup API from a read-only connection, and copies each changed cache file, including `cache/tmp`, where OneNote keeps the page you are writing. It writes only the 64 KB blocks that changed, into an APFS clone of the previous copy that then replaces it, so readers never see a half-written file, and removes copies of files OneNote deleted. It never changes OneNote's files.
 - It re-launches itself so macOS checks its own privacy permission, not the terminal's. Its source and destination are fixed in the code.
 - While running it writes `heartbeat.json` every 5 seconds, and `stopped.json` when it stops. The server uses them to say whether the copy is current and why not.
 - The search index gives page titles, sections, notebooks, typed text and OneNote's handwriting guesses. It updates when you switch pages. Page edit times come from the newer of the index and the page cache.

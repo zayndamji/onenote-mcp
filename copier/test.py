@@ -141,6 +141,32 @@ def main():
     assert "· 0 B written ·" in out_once_again, out_once_again
     assert "\x1b" not in stdout, "no live status line when output is not a terminal"
 
+    # Restart: copies of files deleted while it was stopped are removed, and leftovers.
+    (source / "15.0/cache/00000002.bin").unlink()
+    (dest / "15.0/cache/tmp/00000009.bin.partial").write_bytes(b"x")  # from a copy cut off midway
+    out = subprocess.run([str(exe), "--once"], env=env, capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0 and "· 2 old copies removed" in out.stdout, out.stdout
+    assert not (dest / "15.0/cache/00000002.bin").exists() and not (dest / "15.0/cache/tmp/00000009.bin.partial").exists()
+    assert (dest / cache_rel).exists() and (dest / tmp_rel.parent).is_dir() and copy.exists()
+
+    # One copier at a time, and the copier stops when the program that started it is killed.
+    proc = subprocess.Popen([str(exe), "--max-per-minute", "60"], env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    try:
+        assert wait_for(lambda: (dest / "heartbeat.json").exists()), "no heartbeat while running"
+        second = subprocess.run([str(exe), "--once"], env=env, capture_output=True, text=True, timeout=30)
+        assert second.returncode == 1 and "another onenote-copier is already running (process" in second.stderr, second.stderr
+        child = int(subprocess.run(["pgrep", "-P", str(proc.pid)], capture_output=True, text=True).stdout.split()[0])
+        proc.kill()  # SIGKILL: the parent cannot pass anything on
+        proc.wait()
+        assert wait_for(lambda: subprocess.run(["kill", "-0", str(child)], capture_output=True).returncode != 0), \
+            "child kept running after its parent was killed"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert json.loads((dest / "stopped.json").read_text())["signal"] == "PARENT"
+    assert not (dest / "heartbeat.json").exists()
+
     # Missing source folder: clear message, exit 1.
     out = subprocess.run([str(exe), "--once"], capture_output=True, text=True, timeout=30,
                          env={**env, "COPIER_TEST_SOURCE": str(tmp / "nowhere")})

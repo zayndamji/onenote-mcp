@@ -1,6 +1,7 @@
-// onenote-copier: copies OneNote for Mac's full-text search index databases
-// out of OneNote's app container into a folder this project owns, so nothing
-// else (Claude, the MCP server, a terminal) needs Full Disk Access.
+// onenote-copier: copies OneNote for Mac's full-text search index databases and
+// its page cache out of OneNote's app container into a folder this project owns,
+// so nothing else (Claude, the MCP server, a terminal) needs Full Disk Access.
+// It copies only what changed, and removes copies of files OneNote deleted.
 //
 // Only this binary gets Full Disk Access. It re-launches itself with
 // macOS "responsibility" disclaimed, so macOS checks this binary's own
@@ -90,11 +91,13 @@ nonisolated(unsafe) var liveText = ""
 nonisolated(unsafe) var lastError = ""
 nonisolated(unsafe) var errorRepeats = 0
 
-func hhmmss(_ d: Date = Date()) -> String {
+let timeFormat: DateFormatter = {
     let f = DateFormatter()
     f.dateFormat = "HH:mm:ss"
-    return f.string(from: d)
-}
+    return f
+}()
+
+func hhmmss(_ d: Date = Date()) -> String { timeFormat.string(from: d) }
 
 func size(_ bytes: Int64) -> String {
     bytes == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
@@ -245,31 +248,47 @@ func checkSourceReadable() -> SourceProblem? {
     return nil
 }
 
-func isRegularFileInsideSource(_ path: String) -> Bool {
-    var st = stat()
-    guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return false }
+func realRoot() -> String? {
     var resolved = [CChar](repeating: 0, count: Int(PATH_MAX))
-    guard realpath(path, &resolved) != nil else { return false }
-    var rootResolved = [CChar](repeating: 0, count: Int(PATH_MAX))
-    guard realpath(sourceRoot, &rootResolved) != nil else { return false }
-    return String(cString: resolved).hasPrefix(String(cString: rootResolved) + "/")
+    return realpath(sourceRoot, &resolved) != nil ? String(cString: resolved) : nil
 }
 
-// Paths relative to sourceRoot, like "15.0/FullTextSearchIndex/abc.db".
-func findDatabases() -> [String] {
+func isRegularFileInsideSource(_ path: String, root: String?) -> Bool {
+    var st = stat()
+    guard let root, lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return false }
+    var resolved = [CChar](repeating: 0, count: Int(PATH_MAX))
+    guard realpath(path, &resolved) != nil else { return false }
+    return String(cString: resolved).hasPrefix(root + "/")
+}
+
+// Files found in OneNote's folder, as paths relative to sourceRoot, and the folders that were
+// listed. Only listed folders are pruned, so a folder that could not be read keeps its copies.
+struct Listing {
+    var files: [String] = []
+    var folders: Set<String> = []
+}
+
+func list(_ folders: (String) -> [String], keep: (String) -> Bool) -> Listing {
     let fm = FileManager.default
-    guard let children = try? fm.contentsOfDirectory(atPath: sourceRoot) else { return [] }
-    var found: [String] = []
+    var out = Listing()
+    guard let children = try? fm.contentsOfDirectory(atPath: sourceRoot), let root = realRoot() else { return out }
     for child in children.sorted() {
-        let rel = child + "/FullTextSearchIndex"
-        guard let files = try? fm.contentsOfDirectory(atPath: sourceRoot + "/" + rel) else { continue }
-        for file in files.sorted() where file.hasSuffix(".db") {
-            if isRegularFileInsideSource(sourceRoot + "/" + rel + "/" + file) {
-                found.append(rel + "/" + file)
+        for rel in folders(child) {
+            guard let files = try? fm.contentsOfDirectory(atPath: sourceRoot + "/" + rel) else { continue }
+            out.folders.insert(rel)
+            for file in files.sorted() where keep(file) {
+                if isRegularFileInsideSource(sourceRoot + "/" + rel + "/" + file, root: root) {
+                    out.files.append(rel + "/" + file)
+                }
             }
         }
     }
-    return found
+    return out
+}
+
+// Like "15.0/FullTextSearchIndex/abc.db".
+func findDatabases() -> Listing {
+    list({ [$0 + "/FullTextSearchIndex"] }, keep: { $0.hasSuffix(".db") })
 }
 
 // MARK: - Working cache (15.0/cache): plain file copies of changed files
@@ -277,21 +296,28 @@ func findDatabases() -> [String] {
 // Relative paths like "15.0/cache/000000C0.bin", for every regular file in each cache folder
 // and its tmp folder. OneNote keeps a page it is writing in cache/tmp (a new page can live there
 // for hours) and moves it into cache later.
-func findCacheFiles() -> [String] {
+func findCacheFiles() -> Listing {
+    list({ [$0 + "/cache", $0 + "/cache/tmp"] }, keep: { !$0.hasPrefix(".") })
+}
+
+// Removes copies whose file is gone from OneNote's folder (deleted, or moved from cache/tmp into
+// cache), in the listed folders only, including ones left from before this run and leftover
+// ".partial" files. Returns how many it removed.
+func prune(_ listings: [Listing]) -> Int {
     let fm = FileManager.default
-    guard let children = try? fm.contentsOfDirectory(atPath: sourceRoot) else { return [] }
-    var found: [String] = []
-    for child in children.sorted() {
-        for rel in [child + "/cache", child + "/cache/tmp"] {
-            guard let files = try? fm.contentsOfDirectory(atPath: sourceRoot + "/" + rel) else { continue }
-            for file in files.sorted() where !file.hasPrefix(".") {
-                if isRegularFileInsideSource(sourceRoot + "/" + rel + "/" + file) {
-                    found.append(rel + "/" + file)
-                }
-            }
+    var keep = Set<String>(), folders = Set<String>()
+    for l in listings { keep.formUnion(l.files); folders.formUnion(l.folders) }
+    var removed = 0
+    for rel in folders.sorted() {
+        guard let copies = try? fm.contentsOfDirectory(atPath: destRoot + "/" + rel) else { continue }
+        for file in copies where !keep.contains(rel + "/" + file) {
+            var st = stat()
+            let path = destRoot + "/" + rel + "/" + file
+            guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }  // tmp/ is a folder
+            if unlink(path) == 0 { removed += 1 }
         }
     }
-    return found
+    return removed
 }
 
 func fileStamp(_ path: String) -> String? {
@@ -362,9 +388,9 @@ func writeChanged(_ data: Data, to dst: String) throws -> Int64 {
     return written
 }
 
-// Copies cache files whose size or modification time changed since `done`, and removes copies
-// of files OneNote deleted. OneNote rewrites these files in place, so a copy is kept only if the
-// file did not change while it was being read; otherwise it is retried.
+// Copies cache files whose size or modification time changed since `done`, and forgets files
+// OneNote deleted (prune removes their copies). OneNote rewrites these files in place, so a copy
+// is kept only if the file did not change while it was being read; otherwise it is retried.
 func syncCache(_ files: [String], all: [String]? = nil, done: inout [String: String],
                isPage: inout [String: Bool]) -> CacheCopy {
     var result = CacheCopy()
@@ -407,8 +433,8 @@ func syncCache(_ files: [String], all: [String]? = nil, done: inout [String: Str
     } }
     let present = Set(all ?? files)
     for rel in done.keys where !present.contains(rel) {
-        try? fm.removeItem(atPath: destRoot + "/" + rel)
         done.removeValue(forKey: rel)
+        isPage.removeValue(forKey: rel)
     }
     return result
 }
@@ -440,7 +466,7 @@ func removeHeartbeat() {
 // Records why the copier stopped, so the MCP server can tell a clean stop from the copier
 // being killed. Removed when the copier starts.
 func writeStopRecord(signal sig: Int32) {
-    let names: [Int32: String] = [SIGINT: "SIGINT", SIGTERM: "SIGTERM", SIGHUP: "SIGHUP"]
+    let names: [Int32: String] = [SIGINT: "SIGINT", SIGTERM: "SIGTERM", SIGHUP: "SIGHUP", parentGone: "PARENT"]
     let record: [String: Any] = ["time": iso.string(from: Date()), "signal": names[sig] ?? "\(sig)"]
     if let data = try? JSONSerialization.data(withJSONObject: record, options: [.sortedKeys]) {
         try? data.write(to: URL(fileURLWithPath: destRoot + "/stopped.json"), options: .atomic)
@@ -596,6 +622,28 @@ func copyDatabases(_ databases: [String], known: inout [String: CopyResult])
 // MARK: - Main
 
 nonisolated(unsafe) var stopRequested: Int32 = 0
+let parentGone: Int32 = -1  // stopRequested when the relaunching parent process is gone
+
+// Holds an exclusive lock on destRoot/.copier.lock for as long as this process lives (macOS drops
+// it when the process ends, however it ends). Returns nil when taken, or the other copier's
+// process ID (nil inside when unknown) when another copier holds it.
+nonisolated(unsafe) var lockFD: Int32 = -1
+func takeLock() -> Int?? {
+    try? FileManager.default.createDirectory(atPath: destRoot, withIntermediateDirectories: true)
+    let fd = open(destRoot + "/.copier.lock", O_RDWR | O_CREAT, 0o644)
+    guard fd >= 0 else { return nil }  // can't make the lock file: run unguarded rather than not at all
+    if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+        var buf = [UInt8](repeating: 0, count: 32)
+        let n = pread(fd, &buf, buf.count, 0)
+        close(fd)
+        return .some(n > 0 ? Int(String(decoding: buf[0..<n], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) : nil)
+    }
+    let pid = "\(getpid())\n"
+    ftruncate(fd, 0)
+    _ = pid.withCString { pwrite(fd, $0, strlen($0), 0) }
+    lockFD = fd
+    return nil
+}
 
 func explain(_ problem: SourceProblem) {
     switch problem {
@@ -632,6 +680,13 @@ func run() -> Int32 {
         event("warning", "macOS checks process \(responsible)'s privacy permission, not this program's", error: true)
     }
 
+    // One copier at a time: two would write the same files and remove each other's heartbeat.
+    if let other = takeLock() {
+        fputs("error: another onenote-copier is already running\(other.map { " (process \($0))" } ?? ""). "
+              + "Stop it first (Ctrl+C in its window).\n", stderr)
+        return 1
+    }
+
     if let problem = checkSourceReadable() {
         explain(problem)
         return 1
@@ -641,16 +696,19 @@ func run() -> Int32 {
 
     if opts.once {
         let databases = findDatabases()
-        if databases.isEmpty {
+        if databases.files.isEmpty {
             fputs("No FullTextSearchIndex databases found in OneNote's folder.\n", stderr)
             return 1
         }
         let start = Date()
         var known: [String: CopyResult] = [:], isPage: [String: Bool] = [:]
-        let d = copyDatabases(databases, known: &known)
-        let r = syncCache(findCacheFiles(), done: &cacheDone, isPage: &isPage)
+        let d = copyDatabases(databases.files, known: &known)
+        let cache = findCacheFiles()
+        let r = syncCache(cache.files, done: &cacheDone, isPage: &isPage)
+        let removed = prune([databases, cache])
         event("copied", "\(plural(d.copied.count, "database")) + \(plural(r.copied, "file")) · \(size(d.checked + r.bytes)) checked · "
               + "\(size(d.written + r.written)) written · \(span(Date().timeIntervalSince(start)))"
+              + (removed > 0 ? " · \(plural(removed, "old copy", "old copies")) removed" : "")
               + (r.failed > 0 ? " · \(plural(r.failed, "file")) kept changing" : ""))
         flushErrorRepeats()
         return d.ok && r.failed == 0 ? 0 : 1
@@ -660,6 +718,9 @@ func run() -> Int32 {
         signal(sig) { s in stopRequested = s }
     }
     unlink(destRoot + "/stopped.json")
+    // The relaunching parent waits for this process and passes on Ctrl+C. If it is killed
+    // (kill -9), nothing could stop this one from a terminal any more, so it stops too.
+    let parent = getppid()
 
     let started = Date()
     var run = Totals()
@@ -685,12 +746,16 @@ func run() -> Int32 {
     var isPage: [String: Bool] = [:]           // learned when a file is first read
     var otherCopied: [String: Date] = [:]      // when each non-page file was last copied
     while stopRequested == 0 { autoreleasepool {
+        if getppid() != parent {
+            stopRequested = parentGone
+            return
+        }
         if Date().timeIntervalSince(lastBeat) >= 5 {
             writeHeartbeat(maxPerMinute: opts.maxPerMinute, run: run, lastChange: lastChange)
             lastBeat = Date()
         }
-        let databases = findDatabases()
-        let cacheFiles = findCacheFiles()
+        let dbListing = findDatabases(), cacheListing = findCacheFiles()
+        let databases = dbListing.files, cacheFiles = cacheListing.files
         if databases.isEmpty && cacheFiles.isEmpty {
             if !warnedEmpty {
                 event("waiting", "no OneNote files yet")
@@ -706,9 +771,10 @@ func run() -> Int32 {
                 cacheDone[rel] != fileStamp(sourceRoot + "/" + rel)
                     && (isPage[rel] != false || now.timeIntervalSince(otherCopied[rel] ?? .distantPast) >= otherEvery)
             }
-            let listed = Set(cacheFiles)
-            let deleted = cacheDone.keys.contains { !listed.contains($0) }
-            if (!changedDbs.isEmpty || !due.isEmpty || deleted) && now.timeIntervalSince(lastCopy) >= every {
+            let listed = Set(cacheFiles), dbListed = Set(databases)
+            let goneDbs = dbDone.keys.filter { !dbListed.contains($0) }
+            let deleted = !goneDbs.isEmpty || cacheDone.keys.contains { !listed.contains($0) }
+            if (!changedDbs.isEmpty || !due.isEmpty || deleted || !ready) && now.timeIntervalSince(lastCopy) >= every {
                 lastCopy = now
                 live("↻ copying…")
                 var checked: Int64 = 0, written: Int64 = 0, newBytes: Int64 = 0
@@ -721,18 +787,29 @@ func run() -> Int32 {
                 }
                 let r = syncCache(due, all: cacheFiles, done: &cacheDone, isPage: &isPage)
                 for rel in r.others { otherCopied[rel] = now }
+                for rel in goneDbs { dbDone.removeValue(forKey: rel); dbKnown.removeValue(forKey: rel) }
+                if !goneDbs.isEmpty {
+                    do { try writeManifest(dbKnown.values.sorted { $0.rel < $1.rel }, copiedAt: now) } catch {
+                        errorEvent("can't write manifest.json: \(error.localizedDescription)")
+                    }
+                }
+                // copies of deleted files go, including ones left from before this run (first pass)
+                let removed = prune([dbListing, cacheListing])
                 pages = r.pagesChanged; checked += r.bytes; written += r.written; newBytes += r.pageBytes
                 retries = r.failed
                 let ms = Int(Date().timeIntervalSince(lastCopy) * 1000)
-                let what = [dbs > 0 ? plural(dbs, "database") : nil, pages > 0 ? plural(pages, "page") : nil]
+                let what = [dbs > 0 ? plural(dbs, "database") : nil, pages > 0 ? plural(pages, "page") : nil,
+                            removed > 0 ? plural(removed, "deleted file") : nil]
                     .compactMap { $0 }.joined(separator: " + ")
                 let summary = "\(what.isEmpty ? "nothing new" : what) · \(size(checked)) checked · \(size(newBytes)) written"
                     + (retries > 0 ? " · \(plural(retries, "file")) changing, retrying" : "")
-                let fresh = newBytes > 0  // only new page or index content counts as a copy
-                if !ready {
+                let fresh = newBytes > 0 || removed > 0  // only page or index changes count as a copy
+                let first = !ready  // the first pass: brings the snapshot up to date, not a change
+                if first {
                     ready = true
                     event("ready", "\(plural(databases.count, "database")) + \(plural(r.copied, "file")) · "
-                          + "\(size(checked)) checked · \(size(written)) written · \(span(Double(ms) / 1000))")
+                          + "\(size(checked)) checked · \(size(written)) written · \(span(Double(ms) / 1000))"
+                          + (removed > 0 ? " · \(plural(removed, "old copy", "old copies")) removed" : ""))
                 } else if fresh {
                     if burst == nil { burst = Totals(); burstStart = lastCopy }
                     burst!.copies += 1; burst!.checked += checked; burst!.written += newBytes
@@ -742,7 +819,7 @@ func run() -> Int32 {
                 } else if opts.verbose {
                     event("check", "nothing new (\(plural(r.copied + dbs, "file")) rewritten unchanged or not pages)")
                 }
-                if fresh || run.copies == 0 { run.copies += 1 }
+                if fresh && !first { run.copies += 1 }
                 run.checked += checked; run.written += written; run.retries += retries
                 if isTTY && fresh {
                     // A copy takes milliseconds: hold "copying" half a second so it can be seen, then
@@ -760,12 +837,12 @@ func run() -> Int32 {
             if let last = lastChange {
                 live("· watching  last copy \(hhmmss(last)) (\(span(Date().timeIntervalSince(last))) ago)  ·  \(total)")
             } else {
-                live("· watching  no changes yet  ·  \(total)")
+                live("· watching  no changes since start (\(hhmmss(started)))  ·  \(total)")
             }
         }
         // Check for changes about once a second, for Ctrl+C more often, and wake early when "✓ copied"
         // has been up long enough to give way to the resting line.
-        for _ in 0..<4 where stopRequested == 0 {
+        for _ in 0..<4 where stopRequested == 0 && getppid() == parent {
             usleep(250_000)
             if isTTY && liveText.hasPrefix("✓ copied") && Date() >= copiedShownUntil { break }
         }
@@ -776,7 +853,8 @@ func run() -> Int32 {
     liveText = ""
     removeHeartbeat()
     writeStopRecord(signal: Int32(stopRequested))
-    let why = [SIGINT: "Ctrl+C", SIGHUP: "Terminal closed", SIGTERM: "asked to quit"][Int32(stopRequested)] ?? "signal \(stopRequested)"
+    let why = [SIGINT: "Ctrl+C", SIGHUP: "Terminal closed", SIGTERM: "asked to quit",
+               parentGone: "the program that started it ended"][Int32(stopRequested)] ?? "signal \(stopRequested)"
     event("stopped", "\(why) · ran \(span(Date().timeIntervalSince(started))) · "
           + "\(plural(run.copies, "copy", "copies")) · \(size(run.written)) written")
     return 0

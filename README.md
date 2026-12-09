@@ -11,7 +11,8 @@ It reads the files the OneNote for Mac app keeps on disk, read-only, and draws h
 - Draws a page's handwriting and drawings as PNG images like OneNote does: pen colour, pressure-sensitive width, smooth round strokes, under the page's title and date
 - Shows a whole long page in one overview image, and close-ups of small writing
 - Shows the page you are writing on right now, within about 5 seconds of the app, or only what you wrote in the last few minutes
-- Shows earlier saved versions of a page, including work you erased
+- Shows earlier saved versions of a page, including work you erased, and what changed between two versions (added ink green, erased ink red)
+- Times your work: writing sessions and minutes spent, per page or across pages
 - Lets the AI wait for you to write and pause, then see what you wrote, to follow along as you work
 - Exports pages as PDF, PNG or text, from the AI or with one Terminal command, skipping unchanged pages on repeat
 - Every tool takes the same options with the same ranges, so the AI can pick zoom, ink colour, pen width, the title header and more
@@ -66,6 +67,9 @@ It reads the files the OneNote for Mac app keeps on disk, read-only, and draws h
 | `current_page` | The page you are writing on, last part first |
 | `get_page_changes` | Only the ink written since a time (default the last 15 minutes), with earlier ink greyed |
 | `get_page_versions` | A page's saved versions, for the image tools' `version` option |
+| `compare_versions` | What changed between two versions of a page: added ink green, erased ink red |
+| `get_page_activity` | When you worked on a page: writing sessions, active minutes, the parts you wrote on |
+| `get_activity` | What you worked on across pages in a time, most active first, with minutes per day |
 | `wait_for_edits` | Waits until you write and then pause for `quiet_seconds`, and returns what you wrote; it may miss the newest strokes |
 | `export_pages` | Saves pages as PDF, PNG or text files, by default in `~/OneNote Exports` |
 
@@ -74,13 +78,14 @@ Options work the same in every tool that takes them, with one range each (`statu
 | Option | Tools | Meaning |
 | --- | --- | --- |
 | `page_id` | every page tool | A page ID, a page title (exact, or a unique part), or empty for the page you are writing on |
-| `notebook`, `section`, `since` | list tools, search, export | Filters: name contains, and edited since a date, a time or a time ago (`15m`, `2h`, `3d`) |
+| `notebook`, `section`, `since` | list tools, search, export, activity | Filters: name contains, and edited since a date, a time or a time ago (`15m`, `2h`, `3d`); activity also takes `until` |
 | `limit`, `offset` | list tools, search, versions, export | Paging, `limit` 1 to 500 |
 | `part`, `last_part` | image tools | Letter-size slices: 1 is the first, -1 the last |
 | `zoom` | image tools, export | 1 to 3, 1 is 100 pixels per inch |
 | `version` | image tools, export | 0 is the current page, 1 the oldest saved version |
 | `header`, `ink`, `pen_scale` | image tools, export | Title and date on or off; `color` or `black` ink; stroke width times 0.25 to 4 |
-| `context` | changes, watching | Earlier ink `grey`, `hide` or `color` |
+| `context` | changes, watching, comparing | Ink around the change `grey`, `hide` or `color` |
+| `idle_minutes` | activity | A gap longer than this (1 to 240, default 10) ends a writing session |
 
 ### Exporting
 

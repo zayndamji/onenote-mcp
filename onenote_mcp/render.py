@@ -143,12 +143,15 @@ def render_image(strokes: list[Stroke], left: int, top: int, width: int, height:
         w = s.width * scale * k * look.pen_scale
         least = max(1.0, min_width_px * k)
         widths = [max(least, w * 2 * p) for p in s.pressure] if s.pressure else [max(least, w)] * len(pts)
-        color = (0, 0, 0) if look.ink == "black" and s.color != OLD_INK else s.color
+        color = (0, 0, 0) if look.ink == "black" and s.color not in MARKS else s.color
         _draw_stroke(draw, pts, color, widths)
     return img.resize((width, height), Image.LANCZOS)
 
 
-OLD_INK = (205, 205, 205)  # earlier ink shown for context (get_page_changes): kept grey even with ink "black"
+OLD_INK = (205, 205, 205)  # ink shown only for context (get_page_changes, compare_versions)
+ADDED_INK = (0, 150, 70)    # compare_versions: ink the later version added
+REMOVED_INK = (225, 30, 30)  # compare_versions: ink the later version no longer has
+MARKS = {OLD_INK, ADDED_INK, REMOVED_INK}  # kept as they are with ink "black"
 
 
 def png(img: Image.Image) -> bytes:

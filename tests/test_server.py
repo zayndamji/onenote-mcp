@@ -550,3 +550,48 @@ def test_export_command_line(home, capsys):
 def test_export_filters_narrow_named_pages(home):
     assert server.export_pages(page_ids=[PAGE_GUID], section="nothing")[0]["count"] == 0
     assert server.export_pages(page_ids=[PAGE_GUID], section="fixture", format="txt")[0]["count"] == 1
+
+
+# ---- comparing versions and activity ---------------------------------------------------------------
+
+def test_compare_versions_marks_added_and_erased_ink(snap):
+    beat(snap)
+    meta, img = server.compare_versions(1, page_id=PAGE_GUID)
+    assert (meta["from_version"], meta["to_version"]) == (1, 2)
+    assert (meta["added_strokes"], meta["removed_strokes"], meta["unchanged_strokes"]) == (8, 1, 1)
+    assert server.compare_versions(2, 1, page_id=PAGE_GUID)[0]["from_version"] == 1  # either order
+    im = _png(img)
+    reddish = sum(1 for r, g, b in im.get_flattened_data() if r - g > 60 and r - b > 60)
+    greenish = sum(1 for r, g, b in im.get_flattened_data() if g - r > 40 and g - b > 20)
+    assert reddish > 0 and greenish > 0
+    black = _png(server.compare_versions(1, page_id=PAGE_GUID, ink="black")[1])
+    assert sum(1 for r, g, b in black.get_flattened_data() if r - g > 60) > 0  # red and green stay
+    with pytest.raises(ToolError, match="both version 2"):
+        server.compare_versions(2, 0, page_id=PAGE_GUID)
+    with pytest.raises(ToolError, match="No version 9"):
+        server.compare_versions(9, page_id=PAGE_GUID)
+
+
+def test_page_activity_sessions(snap):
+    beat(snap)
+    out = server.get_page_activity(PAGE_GUID, idle_minutes=5)[0]
+    # fixture stroke times: 1 to 6 s after 1980 (8 strokes in one burst) and 2600 s (the moved container 36)
+    assert out["strokes"] == 9 and len(out["sessions"]) == 2
+    assert out["sessions"][0]["strokes"] == 1 and out["sessions"][1]["strokes"] == 8  # newest first
+    assert out["options"] == {"idle_minutes": 5}
+    one = server.get_page_activity(PAGE_GUID, idle_minutes=60)[0]
+    assert len(one["sessions"]) == 1 and one["active_minutes"] == round((2600 - 1) / 60, 1)
+    late = server.get_page_activity(PAGE_GUID, since="1980-01-01T00:40:00+00:00")[0]
+    assert late["strokes"] == 1
+    with pytest.raises(ToolError, match="until .* must be after since"):
+        server.get_page_activity(PAGE_GUID, since="2020-01-02", until="2020-01-01")
+    with pytest.raises(ToolError, match="idle_minutes must be from 1 to 240"):
+        server.get_page_activity(PAGE_GUID, idle_minutes=0)
+
+
+def test_activity_across_pages(snap):
+    beat(snap)
+    out = server.get_activity(since="1979-12-31")[0]
+    assert out["count"] == 1 and out["pages"][0]["title"] == "Fixture page" and out["strokes"] == 9
+    assert list(out["by_day"]) and server.get_activity(section="nothing", since="1979-12-31")[0]["count"] == 0
+    assert server.get_activity()[0]["count"] == 0  # nothing in the last day

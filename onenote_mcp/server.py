@@ -21,7 +21,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from PIL import Image as PILImage, ImageDraw
 
 from .cache import EPOCH_1980, CacheDir
-from .render import OLD_INK, Header, Look, _font, layout, part_window, png, render_image, render_window
+from .render import ADDED_INK, OLD_INK, REMOVED_INK, Header, Look, _font, layout, part_window, png, render_image, render_window
 from .searchindex import Page, SearchIndex
 from .snapshot import copier_notice, copier_state, max_per_minute, snapshot_dir, stale_warning, version_dir
 
@@ -39,7 +39,9 @@ recently (since="15m"). wait_for_edits waits for them to write and then pause: u
 what they write or draw and give just-in-time feedback. get_page_versions lists a page's saved
 versions, and the image tools take version= to show an older one, erased work included. To read
 small writing, call get_page_region with a rectangle in pixels of the zoom 1 part image.
-export_pages saves pages as PDF, PNG or text files for the user.
+compare_versions shows what was added (green) and erased (red) between two versions.
+get_page_activity and get_activity give writing sessions and minutes spent, per page or across
+pages. export_pages saves pages as PDF, PNG or text files for the user.
 If a result starts with a NOTICE FOR CLAUDE, relay it to the user. If an image result has
 behind_latest_edit, the image may lack the page's latest edit: tell the user, as it says."""
 
@@ -111,7 +113,7 @@ BOUNDS: dict[str, tuple[float, float | None]] = {
     "limit": (1, 500), "offset": (0, None), "version": (0, None),
     "zoom": (1.0, 3.0), "pen_scale": (0.25, 4.0),
     "max_side": (400, 3000), "columns": (0, 20),
-    "quiet_seconds": (5, 600), "timeout_seconds": (10, 900),
+    "quiet_seconds": (5, 600), "timeout_seconds": (10, 900), "idle_minutes": (1, 240),
 }
 CHOICES: dict[str, tuple[str, ...]] = {
     "ink": ("color", "black"),        # pen colours, or all ink black
@@ -677,6 +679,63 @@ CHANGES_PAD = 30  # zoom 1 px around the new ink
 CHANGES_MIN_ZOOM = 0.6  # below this, show only the newest new ink that fits at zoom 1
 
 
+def _closeup(strokes, focus, info: dict, ink, zoom: float, look: Look) -> dict:
+    """One image of the area around the focus strokes (a subset of strokes, by identity), drawing
+    all of strokes as given: layout, cropping, lowering zoom to fit, and when the focus covers too
+    much for a readable image, keeping its newest strokes that fit at zoom 1."""
+    hd = _header(info, ink)
+    g1 = _geometry(1.0)
+    scale, ox, oy, width1, height1, parts = layout(strokes, g1["px_per_inch"], g1["part_height"],
+                                                   g1["margin"], header=hd)
+    in_parts = sorted({int(((y - oy) * scale) // g1["part_height"]) + 1 for st in focus for _, y in st.points})
+
+    def box(group):
+        xs = [(x - ox) * scale for st in group for x, _ in st.points]
+        ys = [(y - oy) * scale for st in group for _, y in st.points]
+        return (max(0.0, min(xs) - CHANGES_PAD), min(float(width1), max(xs) + CHANGES_PAD),
+                max(0.0, min(ys) - CHANGES_PAD), min(float(height1), max(ys) + CHANGES_PAD))
+
+    shown_focus = list(focus)
+    bx1, bx2, by1, by2 = box(shown_focus)
+    if CLAUDE_MAX_SIDE / max(bx2 - bx1, by2 - by1) < CHANGES_MIN_ZOOM:
+        # Too much for one readable image: the newest strokes that fit at zoom 1, growing the box
+        # one stroke at a time, newest first.
+        keep, b = [], None
+        for st in sorted(shown_focus, key=lambda st: st.time or EPOCH_1980, reverse=True):
+            one = box([st])
+            nb = one if b is None else (min(b[0], one[0]), max(b[1], one[1]), min(b[2], one[2]), max(b[3], one[3]))
+            if keep and max(nb[1] - nb[0], nb[3] - nb[2]) > CLAUDE_MAX_SIDE:
+                break
+            keep.append(st)
+            b = nb
+        shown_focus = keep
+        bx1, bx2, by1, by2 = b
+    z = min(zoom, CLAUDE_MAX_SIDE / max(bx2 - bx1, by2 - by1))
+    ppi = max(1, math.floor(BASE_PPI * z))
+    r = ppi / BASE_PPI
+    w, h = max(1, round((bx2 - bx1) * r)), max(1, round((by2 - by1) * r))
+    data = render_window(strokes, round(bx1 * r), round(by1 * r), w, h, ppi, hd,
+                         min_width_px=1.0 if r < 1 else 1 / 3, look=look)
+    part = int(by1 // g1["part_height"]) + 1
+    top0 = (part - 1) * g1["part_height"]
+    return {"png": data, "shown": shown_focus, "parts": parts, "in_parts": in_parts, "zoom": round(r, 2),
+            "lowered": r < zoom - 1e-9, "image_size": [w, h],
+            "region": {"part": part, "x1": round(bx1, 1), "y1": round(by1 - top0, 1),
+                       "x2": round(bx2, 1), "y2": round(by2 - top0, 1)}}
+
+
+CONTEXT_NOTE = {"grey": "light grey", "hide": "left out", "color": "in its colours"}
+
+
+def _with_context(strokes, focus_ids: set[int], context: str) -> list:
+    """strokes with every one not in focus drawn as context says."""
+    if context == "hide":
+        return [st for st in strokes if id(st) in focus_ids]
+    if context == "grey":
+        return [st if id(st) in focus_ids else dataclasses.replace(st, color=OLD_INK) for st in strokes]
+    return list(strokes)
+
+
 def _changes_result(ink, page: Page | None, info: dict, after: datetime, zoom: float, context: str, look: Look,
                     extra: dict | None = None) -> list:
     """get_page_changes' result: the ink changed since after, close up, other ink as context says."""
@@ -693,65 +752,22 @@ def _changes_result(ink, page: Page | None, info: dict, after: datetime, zoom: f
                                         if changed else f"No ink on this page was written or changed since {_iso(after)}.")
                                        + (f" The newest ink is from {_iso(latest)}." if latest else ""),
                             "options": opts}))
-    hd = _header(info, ink)
-    g1 = _geometry(1.0)
-    scale, ox, oy, width1, height1, parts = layout(ink.strokes, g1["px_per_inch"], g1["part_height"],
-                                                   g1["margin"], header=hd)
-    in_parts = sorted({int(((y - oy) * scale) // g1["part_height"]) + 1 for st in new for _, y in st.points})
-
-    def box(strokes):
-        xs = [(x - ox) * scale for st in strokes for x, _ in st.points]
-        ys = [(y - oy) * scale for st in strokes for _, y in st.points]
-        return (max(0.0, min(xs) - CHANGES_PAD), min(float(width1), max(xs) + CHANGES_PAD),
-                max(0.0, min(ys) - CHANGES_PAD), min(float(height1), max(ys) + CHANGES_PAD))
-
-    bx1, bx2, by1, by2 = box(new)
-    total = len(new)
-    if CLAUDE_MAX_SIDE / max(bx2 - bx1, by2 - by1) < CHANGES_MIN_ZOOM:
-        # Too much for one readable image: the newest strokes that fit at zoom 1, growing the box
-        # one stroke at a time, newest first.
-        keep, b = [], None
-        for st in sorted(new, key=lambda st: st.time, reverse=True):
-            one = box([st])
-            nb = one if b is None else (min(b[0], one[0]), max(b[1], one[1]), min(b[2], one[2]), max(b[3], one[3]))
-            if keep and max(nb[1] - nb[0], nb[3] - nb[2]) > CLAUDE_MAX_SIDE:
-                break
-            keep.append(st)
-            b = nb
-        new = keep
-        bx1, bx2, by1, by2 = b
-    z = min(zoom, CLAUDE_MAX_SIDE / max(bx2 - bx1, by2 - by1))
-    ppi = max(1, math.floor(BASE_PPI * z))
-    r = ppi / BASE_PPI
-    w, h = max(1, round((bx2 - bx1) * r)), max(1, round((by2 - by1) * r))
-    fresh = set(map(id, new))
-    if context == "hide":
-        shown = [st for st in ink.strokes if id(st) in fresh]
-    elif context == "grey":
-        shown = [st if id(st) in fresh else dataclasses.replace(st, color=OLD_INK) for st in ink.strokes]
-    else:
-        shown = ink.strokes
-    data = render_window(shown, round(bx1 * r), round(by1 * r), w, h, ppi, hd,
-                         min_width_px=1.0 if r < 1 else 1 / 3, look=look)
-    part = int(by1 // g1["part_height"]) + 1
-    top0 = (part - 1) * g1["part_height"]
-    context_note = {"grey": "earlier ink light grey", "hide": "earlier ink left out", "color": "earlier ink in its colours too"}
-    meta = {**info, "since": _iso(after), "new_strokes": total, "of_strokes": len(ink.strokes),
-            "new_ink_from": _iso(min(st.time for st in new)), "new_ink_to": _iso(max(st.time for st in new)),
-            "parts_with_new_ink": in_parts, "parts": parts,
-            "region": {"part": part, "x1": round(bx1, 1), "y1": round(by1 - top0, 1),
-                       "x2": round(bx2, 1), "y2": round(by2 - top0, 1)},
-            "zoom": round(r, 2), "image_size": [w, h],
-            "note": f"New ink in its colours, {context_note[context]}. region is this image's area in "
+    # _with_context keeps the new strokes themselves, so they are the focus in every context
+    c = _closeup(_with_context(ink.strokes, set(map(id, new)), context), new, info, ink, zoom, look)
+    meta = {**info, "since": _iso(after), "new_strokes": len(new), "of_strokes": len(ink.strokes),
+            "new_ink_from": _iso(min(st.time for st in c["shown"])), "new_ink_to": _iso(max(st.time for st in new)),
+            "parts_with_new_ink": c["in_parts"], "parts": c["parts"], "region": c["region"], "zoom": c["zoom"],
+            "image_size": c["image_size"],
+            "note": f"New ink in its colours, earlier ink {CONTEXT_NOTE[context]}. region is this image's area in "
                     "get_page_region coordinates (zoom 1 pixels of that part; y can run into later parts)."
-                    + (f" zoom was lowered to {r:g} so the whole area fits; call get_page_region on part of "
-                       f"it for detail." if r < zoom - 1e-9 else ""),
+                    + (f" zoom was lowered to {c['zoom']:g} so the whole area fits; call get_page_region on part of "
+                       f"it for detail." if c["lowered"] else ""),
             "options": opts}
-    if len(new) < total:
+    if len(c["shown"]) < len(new):
         meta["shown"] = (f"The new ink covers too much for one readable image, so this shows the newest "
-                         f"{len(new)} of {total} new strokes (from {meta['new_ink_from']}). The rest is in "
+                         f"{len(c['shown'])} of {len(new)} new strokes (from {meta['new_ink_from']}). The rest is in "
                          f"parts_with_new_ink: read those with get_page_image, or call again with a later since.")
-    return _with_notice(_common_meta(ink, meta, page), Image(data=data, format="png"))
+    return _with_notice(_common_meta(ink, meta, page), Image(data=c["png"], format="png"))
 
 
 CHANGES_OPTIONS = """zoom (1 to 3, default 1.5) is lowered when the new ink covers a large area, to keep the
@@ -897,6 +913,176 @@ def get_page_versions(page_id: str = "", limit: int = 50, offset: int = 0) -> li
     shown, paging = _paged(rows, limit, offset)
     return _with_notice({**info, "versions": n, **paging, "list": shown,
                          "note": f"Version {n} is the current page; 1 is the oldest the cache holds."})
+
+
+@mcp.tool(structured_output=False)
+def compare_versions(from_version: int, to_version: int = 0, page_id: str = "", zoom: float = 1.5,
+                     context: str = "grey", header: bool = True, ink: str = "color", pen_scale: float = 1.0) -> list:
+    """What changed on a page between two saved versions, as one close-up: ink the later version
+    added in green, ink it no longer has (erased) in red, and ink both have as context says
+    ("grey", default; "hide"; "color"). Use it to see what the user erased or rewrote, or how a
+    page grew between two times. Ink that was moved shows as red where it was and green where it
+    went. Typed text is not compared.
+    from_version and to_version are version numbers from get_page_versions (1 is the oldest; 0,
+    to_version's default, is the current page); either order works, and the result compares the
+    older with the newer. page_id as in get_page_image. zoom (1 to 3, default 1.5) is lowered when
+    the changes cover a large area; header, ink (red and green stay) and pen_scale as in
+    get_page_image."""
+    _check(version=from_version, zoom=zoom, context=context)
+    _check(version=to_version)
+    look = _look(header, ink, pen_scale)
+    f, page, info = _resolve(page_id)
+    first, message = _ink_or_message(f, info, from_version)
+    if message:
+        return message
+    second, message = _ink_or_message(f, info, to_version)
+    if message:
+        return message
+    if first.version == second.version:
+        _fail(f"from_version and to_version are both version {first.version}: pick two different versions.")
+    old, new = (first, second) if first.version < second.version else (second, first)
+    key = lambda st: tuple(st.points)
+    old_keys, new_keys = {key(st) for st in old.strokes}, {key(st) for st in new.strokes}
+    added = [dataclasses.replace(st, color=ADDED_INK) for st in new.strokes if key(st) not in old_keys]
+    removed = [dataclasses.replace(st, color=REMOVED_INK) for st in old.strokes if key(st) not in new_keys]
+    kept = [st for st in new.strokes if key(st) in old_keys]
+    meta = {**info, "from_version": old.version, "from_saved": _iso(old.version_time),
+            "to_version": new.version, "to_saved": _iso(new.version_time), "versions": len(new.versions),
+            "added_strokes": len(added), "removed_strokes": len(removed), "unchanged_strokes": len(kept),
+            "options": _options(zoom=zoom, context=context, look=look)}
+    if not added and not removed:
+        meta["message"] = "No ink differs between these versions (typed text and pictures are not compared)."
+        return _with_notice(_common_meta(new, meta, page))
+    changes = added + removed
+    c = _closeup(_with_context(kept, set(), context) + removed + added, changes, info, new, zoom, look)
+    meta |= {"parts_with_changes": c["in_parts"], "parts": c["parts"], "region": c["region"], "zoom": c["zoom"],
+             "image_size": c["image_size"],
+             "note": f"Green: added by version {new.version}. Red: in version {old.version} but not {new.version} "
+                     f"(erased, or moved: then green where it went). Unchanged ink {CONTEXT_NOTE[context]}. region is "
+                     "in get_page_region coordinates of the later version."
+                     + (f" zoom was lowered to {c['zoom']:g} so the whole area fits." if c["lowered"] else "")}
+    if len(c["shown"]) < len(changes):
+        meta["shown"] = (f"The changes cover too much for one readable image, so this shows {len(c['shown'])} of "
+                         f"{len(changes)} changed strokes; the rest are in parts_with_changes (or compare versions "
+                         f"closer together).")
+    common = _common_meta(new, meta, page)
+    common.pop("old_version", None)
+    return _with_notice(common, Image(data=c["png"], format="png"))
+
+
+ACTIVITY_HELP = """Stroke times are when OneNote's ink containers were last changed (about one per stroke): ink
+written in a session counts there; ink moved keeps its time; ink partly erased counts at the
+erase; ink fully erased is gone, so erasing alone does not show. A session is a run of strokes
+with no gap longer than idle_minutes (1 to 240, default 10); its active_minutes add up the gaps
+within it (writing time, not wall-clock time)."""
+
+
+def _sessions(strokes: list, idle: float, part_of) -> list[dict]:
+    """Work sessions from stroke times, oldest first."""
+    timed = sorted((st for st in strokes if st.time), key=lambda st: st.time)
+    out: list[dict] = []
+    for st in timed:
+        if out and (st.time - out[-1]["_end"]).total_seconds() <= idle:
+            cur = out[-1]
+            cur["_active"] += (st.time - cur["_end"]).total_seconds()
+            cur["_end"] = st.time
+            cur["strokes"] += 1
+            cur["_parts"].add(part_of(st))
+        else:
+            out.append({"_start": st.time, "_end": st.time, "_active": 0.0, "strokes": 1, "_parts": {part_of(st)}})
+    return [{"start": _iso(s["_start"]), "end": _iso(s["_end"]), "active_minutes": round(s["_active"] / 60, 1),
+             "strokes": s["strokes"], "parts": sorted(s["_parts"])} for s in out]
+
+
+def _window(since: str, until: str) -> tuple[datetime | None, datetime | None]:
+    after, before = _since(since), _since(until) if until.strip() else None
+    if after and before and before <= after:
+        _fail(f"until ({_iso(before)}) must be after since ({_iso(after)}).")
+    return after, before
+
+
+def _activity(ink, info: dict, after, before, idle_minutes: float) -> dict:
+    """One page's sessions and totals within [after, before]."""
+    hd = _header(info, ink)
+    g1 = _geometry(1.0)
+    scale, _, oy, *_ = layout(ink.strokes, g1["px_per_inch"], g1["part_height"], g1["margin"], header=hd)
+    part_of = lambda st: int(((st.points[0][1] - oy) * scale) // g1["part_height"]) + 1
+    inside = [st for st in ink.strokes if st.time and (after is None or st.time >= after)
+              and (before is None or st.time <= before)]
+    sessions = _sessions(inside, idle_minutes * 60, part_of)
+    by_day: dict[str, float] = {}
+    for s in sessions:
+        day = s["start"][:10]
+        by_day[day] = round(by_day.get(day, 0) + s["active_minutes"], 1)
+    return {"strokes": len(inside), "active_minutes": round(sum(s["active_minutes"] for s in sessions), 1),
+            "first": sessions[0]["start"] if sessions else None, "last": sessions[-1]["end"] if sessions else None,
+            "by_day": by_day, "sessions": sessions}
+
+
+@mcp.tool(structured_output=False)
+def get_page_activity(page_id: str = "", since: str = "", until: str = "", idle_minutes: float = 10,
+                      limit: int = 50, offset: int = 0) -> list:
+    """When the user worked on a page: their writing sessions (start, end, active minutes,
+    strokes, and which parts they wrote on), newest first, with totals per day. Use it to answer
+    "how long did I spend on this" or "when did I do problem 3", or to time a practice exam.
+    page_id as in get_page_image. since and until (both optional) bound the time: an ISO date or
+    time in the user's local time, or a time ago (90s, 15m, 2h, 3d). limit (1 to 500, default
+    50) and offset page through the sessions.
+    """ + ACTIVITY_HELP
+    _check(idle_minutes=idle_minutes, limit=limit, offset=offset)
+    after, before = _window(since, until)
+    f, page, info = _resolve(page_id)
+    ink_, message = _ink_or_message(f, info)
+    if message:
+        return message
+    act = _activity(ink_, info, after, before, idle_minutes)
+    shown, paging = _paged(act.pop("sessions")[::-1], limit, offset)
+    return _with_notice({**info, "since": _iso(after), "until": _iso(before), **act, "sessions": shown,
+                         "session_paging": paging, "options": _options(idle_minutes=idle_minutes)})
+
+
+@mcp.tool(structured_output=False)
+def get_activity(notebook: str = "", section: str = "", since: str = "1d", until: str = "", idle_minutes: float = 10,
+                 limit: int = 10, offset: int = 0) -> list:
+    """What the user worked on, across pages: each page edited in the time, with its writing
+    sessions, active minutes and strokes, most active first, and totals per day. Use it for "what
+    did I do today", a study log, or how time split between courses.
+    notebook and section as in list_pages. since (default 1d) and until (optional): an ISO date
+    or time in the user's local time, or a time ago (90s, 15m, 2h, 3d). limit (1 to 500, default
+    10) and offset page through the pages; each page shows its 5 newest sessions (see
+    get_page_activity for all). Pages are read from the cache, about a second each for long ones.
+    """ + ACTIVITY_HELP
+    _check(idle_minutes=idle_minutes, limit=limit, offset=offset)
+    after, before = _window(since, until)
+    pages, edited, _ = _select(notebook, section, "")
+    cache = _cachedir()
+    files = cache.files_for_pages([p.id for p in pages])
+    # only pages whose newest edit is in the window can hold strokes from it
+    candidates = [p for p in pages if p.id in files and (after is None or (edited.get(p.id) and edited[p.id] >= after))]
+    rows, by_day, skipped = [], {}, []
+    for p in candidates:
+        try:
+            ink_ = cache.page(files[p.id])
+        except (ValueError, FileNotFoundError):
+            skipped.append(p.title)
+            continue
+        info = _page_info(p, edited)
+        act = _activity(ink_, info, after, before, idle_minutes)
+        if not act["strokes"]:
+            continue
+        for day, m in act["by_day"].items():
+            by_day[day] = round(by_day.get(day, 0) + m, 1)
+        act["sessions"] = act["sessions"][::-1][:5]
+        rows.append({**info, **act})
+    rows.sort(key=lambda r: (r["active_minutes"], r["strokes"]), reverse=True)
+    shown, paging = _paged(rows, limit, offset)
+    out = {"since": _iso(after), "until": _iso(before), **paging,
+           "active_minutes": round(sum(r["active_minutes"] for r in rows), 1),
+           "strokes": sum(r["strokes"] for r in rows), "by_day": dict(sorted(by_day.items())),
+           "pages": shown, "options": _options(idle_minutes=idle_minutes)}
+    if skipped:
+        out["unreadable"] = skipped
+    return _with_notice(out)
 
 
 # ---- export --------------------------------------------------------------------------------------

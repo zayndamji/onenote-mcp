@@ -305,7 +305,16 @@ struct CacheCopy {
     var bytes: Int64 = 0    // size of the files that changed
     var written: Int64 = 0  // bytes actually written (only changed blocks)
     var failed = 0
+    var pagesChanged = 0         // page files that got new bytes
+    var pageBytes: Int64 = 0     // bytes written to page files
+    var others: [String] = []    // non-page files copied
 }
+
+// Page files hold a page node: its record type (0x6000B) or a property only page nodes have
+// (0x24001D5F, for small pages with no record headers). Every page file in the cache had one
+// of the two and almost no other files had either.
+let pageMarkers = [Data([0x0B, 0x00, 0x06, 0x00]), Data([0x5F, 0x1D, 0x00, 0x24])]
+func looksLikePage(_ data: Data) -> Bool { pageMarkers.contains { data.range(of: $0) != nil } }
 
 // MARK: - Writing only what changed
 
@@ -324,8 +333,11 @@ func writeChanged(_ data: Data, to dst: String) throws -> Int64 {
         try data.write(to: URL(fileURLWithPath: dst), options: .atomic)
         return Int64(data.count)
     }
-    guard !data.isEmpty, let old = FileManager.default.contents(atPath: dst), !old.isEmpty,
-          clonefile(dst, tmp, 0) == 0 else { return try whole() }
+    guard !data.isEmpty, let old = FileManager.default.contents(atPath: dst), !old.isEmpty else { return try whole() }
+    // Identical: leave the copy alone, so its modification time (which tells the MCP server to
+    // decode the page again) does not change. OneNote often rewrites a file without changing it.
+    if old == data { return 0 }
+    guard clonefile(dst, tmp, 0) == 0 else { return try whole() }
     let fd = open(tmp, O_WRONLY)
     guard fd >= 0 else { unlink(tmp); return try whole() }
     var written: Int64 = 0
@@ -353,7 +365,8 @@ func writeChanged(_ data: Data, to dst: String) throws -> Int64 {
 // Copies cache files whose size or modification time changed since `done`, and removes copies
 // of files OneNote deleted. OneNote rewrites these files in place, so a copy is kept only if the
 // file did not change while it was being read; otherwise it is retried.
-func syncCache(_ files: [String], done: inout [String: String]) -> CacheCopy {
+func syncCache(_ files: [String], all: [String]? = nil, done: inout [String: String],
+               isPage: inout [String: Bool]) -> CacheCopy {
     var result = CacheCopy()
     let fm = FileManager.default
     // Each file's buffers are freed when its pool drains: this program has no run loop, so
@@ -369,7 +382,12 @@ func syncCache(_ files: [String], done: inout [String: String]) -> CacheCopy {
                 let dst = destRoot + "/" + rel
                 do {
                     try fm.createDirectory(atPath: (dst as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-                    result.written += try writeChanged(data, to: dst)
+                    let w = try writeChanged(data, to: dst)
+                    let page = looksLikePage(data)
+                    isPage[rel] = page
+                    result.written += w
+                    if page && w > 0 { result.pagesChanged += 1; result.pageBytes += w }
+                    if !page { result.others.append(rel) }
                     ok = true
                     result.bytes += Int64(data.count)
                 } catch {
@@ -387,7 +405,7 @@ func syncCache(_ files: [String], done: inout [String: String]) -> CacheCopy {
             result.failed += 1
         }
     } }
-    let present = Set(files)
+    let present = Set(all ?? files)
     for rel in done.keys where !present.contains(rel) {
         try? fm.removeItem(atPath: destRoot + "/" + rel)
         done.removeValue(forKey: rel)
@@ -545,8 +563,11 @@ func writeManifest(_ results: [CopyResult], copiedAt: Date) throws {
 }
 
 
-// Copies every database: (all copied, databases copied, bytes checked, bytes written).
-func copyAll(_ databases: [String]) -> (ok: Bool, count: Int, checked: Int64, written: Int64) {
+// Copies the given databases (the ones that changed) and rewrites the manifest with every database
+// copied so far: (copied without error, the ones that did, those that got new bytes, bytes checked,
+// bytes written).
+func copyDatabases(_ databases: [String], known: inout [String: CopyResult])
+    -> (ok: Bool, copied: [String], changed: Int, checked: Int64, written: Int64) {
     let start = Date()
     var results: [CopyResult] = []
     var ok = true
@@ -561,13 +582,15 @@ func copyAll(_ databases: [String]) -> (ok: Bool, count: Int, checked: Int64, wr
             ok = false
         }
     } }
+    for r in results { known[r.rel] = r }
     if !results.isEmpty {
-        do { try writeManifest(results, copiedAt: start) } catch {
+        do { try writeManifest(known.values.sorted { $0.rel < $1.rel }, copiedAt: start) } catch {
             errorEvent("can't write manifest.json: \(error.localizedDescription)")
             ok = false
         }
     }
-    return (ok, results.count, results.reduce(0) { $0 + $1.bytes }, results.reduce(0) { $0 + $1.written })
+    return (ok, results.map(\.rel), results.filter { $0.written > 0 }.count,
+            results.reduce(0) { $0 + $1.bytes }, results.reduce(0) { $0 + $1.written })
 }
 
 // MARK: - Main
@@ -594,6 +617,7 @@ func explain(_ problem: SourceProblem) {
 let burstGap: TimeInterval = 60  // a minute without changes ends a burst of writing
 let copyingShown: TimeInterval = 0.5  // the status line's "↻ copying…", at least (terminal only)
 let copiedShown: TimeInterval = 1     // then "✓ copied ...", before the resting "· watching" line
+let otherEvery: TimeInterval = 60     // non-page files OneNote keeps rewriting: copied at most this often
 
 func run() -> Int32 {
     let opts = parseOptions()
@@ -622,9 +646,10 @@ func run() -> Int32 {
             return 1
         }
         let start = Date()
-        let d = copyAll(databases)
-        let r = syncCache(findCacheFiles(), done: &cacheDone)
-        event("copied", "\(plural(d.count, "database")) + \(plural(r.copied, "file")) · \(size(d.checked + r.bytes)) checked · "
+        var known: [String: CopyResult] = [:], isPage: [String: Bool] = [:]
+        let d = copyDatabases(databases, known: &known)
+        let r = syncCache(findCacheFiles(), done: &cacheDone, isPage: &isPage)
+        event("copied", "\(plural(d.copied.count, "database")) + \(plural(r.copied, "file")) · \(size(d.checked + r.bytes)) checked · "
               + "\(size(d.written + r.written)) written · \(span(Date().timeIntervalSince(start)))"
               + (r.failed > 0 ? " · \(plural(r.failed, "file")) kept changing" : ""))
         flushErrorRepeats()
@@ -640,7 +665,6 @@ func run() -> Int32 {
     var run = Totals()
     var burst: Totals? = nil  // the current burst of edits
     var burstStart = Date(), lastChange: Date? = nil
-    var lastSignature = ""
     var lastCopy = Date.distantPast
     var lastBeat = Date.distantPast
     var warnedEmpty = false
@@ -655,6 +679,10 @@ func run() -> Int32 {
     }
 
     var copiedShownUntil = Date.distantPast  // "✓ copied" stays up this long, then the resting line
+    var dbDone: [String: String] = [:]         // each database's stamp when last copied
+    var dbKnown: [String: CopyResult] = [:]    // for the manifest
+    var isPage: [String: Bool] = [:]           // learned when a file is first read
+    var otherCopied: [String: Date] = [:]      // when each non-page file was last copied
     while stopRequested == 0 { autoreleasepool {
         if Date().timeIntervalSince(lastBeat) >= 5 {
             writeHeartbeat(maxPerMinute: opts.maxPerMinute, run: run, lastChange: lastChange)
@@ -669,41 +697,53 @@ func run() -> Int32 {
             }
         } else {
             warnedEmpty = false
-            let sig = signature(of: databases)
-            let dbChanged = sig != lastSignature
-            let cacheChanged = cacheFiles.contains { cacheDone[$0] != fileStamp(sourceRoot + "/" + $0) }
-                || cacheDone.count != cacheFiles.count
-            if (dbChanged || cacheChanged) && Date().timeIntervalSince(lastCopy) >= every {
-                lastCopy = Date()
+            let now = Date()
+            let changedDbs = databases.filter { dbDone[$0] != signature(of: [$0]) }
+            // OneNote rewrites some non-page files (00000000.bin, 00000002.bin, header) every few
+            // seconds while it is in use, without page content: copy those at most once a minute.
+            let due = cacheFiles.filter { rel in
+                cacheDone[rel] != fileStamp(sourceRoot + "/" + rel)
+                    && (isPage[rel] != false || now.timeIntervalSince(otherCopied[rel] ?? .distantPast) >= otherEvery)
+            }
+            let listed = Set(cacheFiles)
+            let deleted = cacheDone.keys.contains { !listed.contains($0) }
+            if (!changedDbs.isEmpty || !due.isEmpty || deleted) && now.timeIntervalSince(lastCopy) >= every {
+                lastCopy = now
                 live("↻ copying…")
-                var pass = Totals(copies: 1)
-                var dbs = 0, files = 0
-                if dbChanged {
-                    let d = copyAll(databases)
-                    if d.ok { lastSignature = sig }
-                    dbs = d.count; pass.checked += d.checked; pass.written += d.written
+                var checked: Int64 = 0, written: Int64 = 0, newBytes: Int64 = 0
+                var dbs = 0, pages = 0, retries = 0
+                if !changedDbs.isEmpty {
+                    let stamps = Dictionary(uniqueKeysWithValues: changedDbs.map { ($0, signature(of: [$0])) })
+                    let d = copyDatabases(changedDbs, known: &dbKnown)
+                    for rel in d.copied { dbDone[rel] = stamps[rel] }
+                    dbs = d.changed; checked += d.checked; written += d.written; newBytes += d.written
                 }
-                if cacheChanged {
-                    let r = syncCache(cacheFiles, done: &cacheDone)
-                    files = r.copied; pass.checked += r.bytes; pass.written += r.written; pass.retries = r.failed
-                }
+                let r = syncCache(due, all: cacheFiles, done: &cacheDone, isPage: &isPage)
+                for rel in r.others { otherCopied[rel] = now }
+                pages = r.pagesChanged; checked += r.bytes; written += r.written; newBytes += r.pageBytes
+                retries = r.failed
                 let ms = Int(Date().timeIntervalSince(lastCopy) * 1000)
-                let what = [dbs > 0 ? plural(dbs, "database") : nil, files > 0 ? plural(files, "file") : nil]
+                let what = [dbs > 0 ? plural(dbs, "database") : nil, pages > 0 ? plural(pages, "page") : nil]
                     .compactMap { $0 }.joined(separator: " + ")
-                let summary = "\(what.isEmpty ? "nothing" : what) · \(size(pass.checked)) checked · \(size(pass.written)) written"
-                    + (pass.retries > 0 ? " · \(plural(pass.retries, "file")) changing, retrying" : "")
+                let summary = "\(what.isEmpty ? "nothing new" : what) · \(size(checked)) checked · \(size(newBytes)) written"
+                    + (retries > 0 ? " · \(plural(retries, "file")) changing, retrying" : "")
+                let fresh = newBytes > 0  // only new page or index content counts as a copy
                 if !ready {
                     ready = true
-                    event("ready", "\(summary) · \(span(Double(ms) / 1000))")
-                } else {
+                    event("ready", "\(plural(databases.count, "database")) + \(plural(r.copied, "file")) · "
+                          + "\(size(checked)) checked · \(size(written)) written · \(span(Double(ms) / 1000))")
+                } else if fresh {
                     if burst == nil { burst = Totals(); burstStart = lastCopy }
-                    burst!.copies += 1; burst!.checked += pass.checked; burst!.written += pass.written
-                    burst!.retries += pass.retries
+                    burst!.copies += 1; burst!.checked += checked; burst!.written += newBytes
+                    burst!.retries += retries
                     lastChange = lastCopy
                     if opts.verbose { event("copy", "\(summary) · \(ms) ms") }
+                } else if opts.verbose {
+                    event("check", "nothing new (\(plural(r.copied + dbs, "file")) rewritten unchanged or not pages)")
                 }
-                run.copies += 1; run.checked += pass.checked; run.written += pass.written; run.retries += pass.retries
-                if isTTY {
+                if fresh || run.copies == 0 { run.copies += 1 }
+                run.checked += checked; run.written += written; run.retries += retries
+                if isTTY && fresh {
                     // A copy takes milliseconds: hold "copying" half a second so it can be seen, then
                     // show what was copied for a second.
                     let held = Date().timeIntervalSince(lastCopy)

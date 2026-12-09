@@ -62,7 +62,7 @@ onenote-copier  every 5 s → ~/Library/Application Support/OneNote MCP/snapshot
 · watching  last copy 10:13:30 (16 min ago)  ·  this run: 42 copies, 1.3 MB written
 ```
 
-The status line shows `↻ copying…` for half a second, then `✓ copied` with the copy's numbers and duration for a second, then `· watching` again. "checked" is what it read and compared, "written" what reached the disk. A `writing` line sums up each burst of edits once a minute passes without changes. Errors print once, with repeats counted.
+The status line shows `↻ copying…` for half a second, then `✓ copied` with the copy's numbers and duration for a second, then `· watching` again. "checked" is what it read and compared, "written" what reached the disk. A `writing` line sums up each burst of edits once a minute passes without changes. Errors print once, with repeats counted. Only new page or search-index content counts as a copy: OneNote rewrites a few bookkeeping files (no pages in them) every few seconds while it is open, and the copier copies those at most once a minute, quietly, and leaves files that did not really change untouched.
 
 ## Using it
 

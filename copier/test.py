@@ -61,16 +61,19 @@ def main():
     env = {**os.environ, "COPIER_TEST_SOURCE": str(source), "COPIER_TEST_DEST": str(dest)}
     rel = Path("15.0/FullTextSearchIndex/test.db")
     writer = make_index(source / rel)
+    PAGE = bytes([0x0B, 0x00, 0x06, 0x00])  # a page node's record type: what marks a page file
     cache_rel = Path("15.0/cache/00000001.bin")
     (source / cache_rel).parent.mkdir(parents=True)
-    (source / cache_rel).write_bytes(b"first version" * 100)
+    (source / cache_rel).write_bytes(PAGE + b"first version" * 100)
+    busy_rel = Path("15.0/cache/00000000.bin")  # no page: OneNote rewrites files like it all the time
+    (source / busy_rel).write_bytes(b"bookkeeping 0" * 100)
     (source / cache_rel.parent / "header").write_bytes(b"h" * 72)
     big_rel = Path("15.0/cache/00000003.bin")  # a big page, changed in one place later
-    big = bytearray(os.urandom(1 << 20))
+    big = bytearray(PAGE + os.urandom((1 << 20) - 4))
     (source / big_rel).write_bytes(big)
     tmp_rel = Path("15.0/cache/tmp/00000002.bin")  # a page OneNote is still writing
     (source / tmp_rel).parent.mkdir()
-    (source / tmp_rel).write_bytes(b"new page" * 100)
+    (source / tmp_rel).write_bytes(PAGE + b"new page" * 100)
     assert (source / f"{rel}-wal").stat().st_size > 0, "fixture rows should still be in the WAL"
     copy = dest / rel
 
@@ -80,18 +83,21 @@ def main():
     assert out.stdout.startswith("onenote-copier  every 5 s → "), out.stdout
     assert re.search(r"\n\d\d:\d\d:\d\d  copied ", out.stdout), out.stdout
     assert "warning" not in out.stderr, out.stderr  # macOS checks the copier's own permission
-    assert " copied   1 database + 4 files · " in out.stdout, out.stdout
+    assert " copied   1 database + 5 files · " in out.stdout, out.stdout
     assert rows(copy, "SELECT Text FROM PageElements") == [("hello from the fixture",)]
     assert rows(copy, "PRAGMA journal_mode") == [("delete",)]
     assert not (dest / f"{rel}-wal").exists() and not (dest / f"{rel}.partial").exists()
     assert (dest / "manifest.json").exists()
-    assert (dest / cache_rel).read_bytes() == b"first version" * 100
+    assert (dest / cache_rel).read_bytes() == PAGE + b"first version" * 100
     assert (dest / cache_rel.parent / "header").exists()
-    assert (dest / tmp_rel).read_bytes() == b"new page" * 100, "cache/tmp not copied"
+    assert (dest / tmp_rel).read_bytes() == PAGE + b"new page" * 100, "cache/tmp not copied"
+    assert (dest / busy_rel).exists(), "a non-page file is copied too"
     assert not (dest / "heartbeat.json").exists(), "--once writes no heartbeat"
 
     # A second --once finds every file the same as its copy: nothing is written.
+    stamps = {p: p.stat().st_mtime_ns for p in dest.rglob("*.bin")}
     out_once_again = subprocess.run([str(exe), "--once"], env=env, capture_output=True, text=True, timeout=30).stdout
+    assert all(p.stat().st_mtime_ns == m for p, m in stamps.items()), "unchanged copies must keep their time"
 
     # Loop: copies at start, picks up a change, then stops cleanly on Ctrl+C sent to the parent.
     copy.unlink()
@@ -104,15 +110,18 @@ def main():
         assert wait_for(lambda: len(rows(copy, "SELECT Text FROM PageElements")) == 2), "change not copied"
         assert wait_for(lambda: (dest / "heartbeat.json").exists()), "no heartbeat while running"
         assert not (dest / "stopped.json").exists(), "stop record kept after starting"
-        (source / cache_rel).write_bytes(b"second version" * 100)
-        assert wait_for(lambda: (dest / cache_rel).read_bytes() == b"second version" * 100), "cache change not copied"
+        (source / cache_rel).write_bytes(PAGE + b"second version" * 100)
+        assert wait_for(lambda: (dest / cache_rel).read_bytes() == PAGE + b"second version" * 100), "cache change not copied"
+        (source / busy_rel).write_bytes(b"bookkeeping 1" * 100)  # copied at most once a minute
+        time.sleep(3)
+        assert (dest / busy_rel).read_bytes() == b"bookkeeping 0" * 100, "non-page file copied again within a minute"
         (source / cache_rel.parent / "header").unlink()
         assert wait_for(lambda: not (dest / cache_rel.parent / "header").exists()), "deleted cache file kept"
         big[700_000] ^= 0xFF  # one byte, in one 64 KB block
         (source / big_rel).write_bytes(big)
         assert wait_for(lambda: (dest / big_rel).read_bytes() == bytes(big)), "big file change not copied"
-        (source / tmp_rel).write_bytes(b"new page, more ink" * 100)
-        assert wait_for(lambda: (dest / tmp_rel).read_bytes() == b"new page, more ink" * 100), "cache/tmp change not copied"
+        (source / tmp_rel).write_bytes(PAGE + b"new page, more ink" * 100)
+        assert wait_for(lambda: (dest / tmp_rel).read_bytes() == PAGE + b"new page, more ink" * 100), "cache/tmp change not copied"
         (source / tmp_rel).rename(source / "15.0/cache/00000002.bin")  # OneNote moves it into cache
         assert wait_for(lambda: (dest / "15.0/cache/00000002.bin").exists() and not (dest / tmp_rel).exists()), \
             "moved tmp file not followed"
@@ -127,7 +136,8 @@ def main():
     stop = json.loads((dest / "stopped.json").read_text())
     assert stop["signal"] == "SIGINT" and stop["time"], stop
     assert " ready    1 database" in stdout and stdout.count(" copy     1 database") >= 1, stdout
-    assert " copy     1 file · 1 MB checked · 66 KB written · " in stdout, stdout  # one 64 KB block
+    assert " copy     1 page · 1 MB checked · 66 KB written · " in stdout, stdout  # one 64 KB block
+    assert "bookkeeping" not in stdout and " copy     nothing new" not in stdout, stdout
     assert "· 0 B written ·" in out_once_again, out_once_again
     assert "\x1b" not in stdout, "no live status line when output is not a terminal"
 

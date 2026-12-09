@@ -18,8 +18,10 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from mcp.server.mcpserver import Image, MCPServer
+import anyio.from_thread
+from mcp.server.mcpserver import Context, Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 from PIL import Image as PILImage, ImageDraw
 
 from .cache import EPOCH_1980, CacheDir
@@ -38,7 +40,8 @@ their work; export_pages saves files for them.
 Shared options mean the same in every tool (status lists the ranges):
 - page_id: a page ID, a title (exact, or a unique part), or "" for the page being written now.
 - notebook, section: name contains (any case). since, until: an ISO date or time in the user's
-  local time (2026-12-07, 2026-12-07T14:30) or a time ago (90s, 15m, 2h, 3d).
+  local time (2026-12-07, 2026-12-07T14:30) or a time ago (90s, 15m, 2h, 3d); until with a
+  date alone means through the end of that day.
 - limit (1 to 500), offset (0 up): paging; results give count, shown and truncated.
 - part, last_part: letter-size slices of the page, 1 the first, -1 the last; last_part 0 means
   only part. zoom (1 to 3): 1 is 100 px per inch.
@@ -61,19 +64,30 @@ def _compact(item):
     return "{\n" + ",\n".join(f" {json.dumps(k)}: {json.dumps(v, ensure_ascii=False)}" for k, v in item.items()) + "\n}"
 
 
-def _tool(fn):
-    """Registers fn as an MCP tool: its docstring, dedented, is the description, and dict results
-    go out as compact JSON. fn itself is unchanged, so tests and the export command call it."""
+READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+# export_pages writes files, but only its own exports in a folder of its own, so it is not destructive
+WRITES_FILES = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+
+
+def _tool(fn=None, *, annotations: ToolAnnotations = READ_ONLY):
+    """Registers fn as an MCP tool: its docstring, dedented, is the description, dict results go
+    out as compact JSON, and the annotations tell clients it only reads (the default). fn itself
+    is unchanged, so tests and the export command call it."""
+    if fn is None:
+        return functools.partial(_tool, annotations=annotations)
+
     @functools.wraps(fn)
     def sent(*args, **kwargs):
         return [_compact(item) for item in fn(*args, **kwargs)]
     sent.__doc__ = inspect.cleandoc(fn.__doc__ or "")
-    mcp.tool(structured_output=False)(sent)
+    mcp.tool(structured_output=False, annotations=annotations)(sent)
     schema = mcp._tool_manager.get_tool(fn.__name__).parameters
     schema.pop("title", None)
     for prop in schema.get("properties", {}).values():  # "Page Id" for page_id says nothing new
         prop.pop("title", None)
     return fn
+
+
 _cache: CacheDir | None = None
 _cache_lock = threading.Lock()
 
@@ -219,22 +233,34 @@ def _resolve(page_id: str) -> tuple[Path | None, Page | None, dict]:
     return found
 
 
-def _since(since: str) -> datetime | None:
+def _parse_iso(text: str) -> datetime:
+    """datetime.fromisoformat, also taking a trailing Z (Python 3.10's does not)."""
+    text = text.strip()
+    return datetime.fromisoformat(text[:-1] + "+00:00" if text[-1:] in "Zz" and len(text) > 10 else text)
+
+
+def _since(since: str, name: str = "since", end_of_day: bool = False) -> datetime | None:
+    """A time from an ISO date or time (local unless it has a zone) or a time ago. A date alone
+    is the start of that day, or with end_of_day its end (for until)."""
     if not since.strip():
         return None
     if m := _AGO.match(since):
         return datetime.now().astimezone() - timedelta(seconds=float(m[1]) * _UNIT[m[2][0].lower()])
     try:
-        d = datetime.fromisoformat(since.strip())
+        d = _parse_iso(since)
     except ValueError:
-        _fail(f"since must be {SINCE_HELP}, not {since!r}.")
-    return d if d.tzinfo else d.astimezone()  # a time without a zone is this Mac's local time
+        _fail(f"{name} must be {SINCE_HELP}, not {since!r}.")
+    d = d if d.tzinfo else d.astimezone()  # a time without a zone is this Mac's local time
+    if end_of_day and _DATE_ONLY.match(since):
+        d += timedelta(days=1, microseconds=-1)
+    return d
 
 
 SINCE_HELP = ("an ISO date or time in the user's local time unless it has a zone (2026-12-07, "
               "2026-12-07T14:30), or a time ago (90s, 15m, 2h, 3d)")
 _AGO = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?|d|days?)\s*(ago)?\s*$", re.I)
 _UNIT = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+_DATE_ONLY = re.compile(r"^\s*\d{4}-\d{2}-\d{2}\s*$")
 
 
 def _select(notebook: str, section: str, since: str) -> tuple[list[Page], dict[str, datetime], datetime | None]:
@@ -484,8 +510,6 @@ def _image_result(ink, info: dict, page: Page | None, part: int, last_part: int,
     return _with_notice(*out)
 
 
-
-
 @_tool
 def get_page_image(page_id: str = "", part: int = 1, last_part: int = 0, zoom: float = 1.0, version: int = 0,
                    header: bool = True, ink: str = "color", pen_scale: float = 1.0) -> list:
@@ -663,14 +687,16 @@ CHANGES_PAD = 30  # zoom 1 px around the new ink
 CHANGES_MIN_ZOOM = 0.6  # below this, show only the newest new ink that fits at zoom 1
 
 
-def _closeup(strokes, focus, info: dict, ink, zoom: float, look: Look) -> dict:
+def _closeup(strokes, focus, info: dict, ink, zoom: float, look: Look, page=None) -> dict:
     """One image of the area around the focus strokes (a subset of strokes, by identity), drawing
     all of strokes as given: layout, cropping, lowering zoom to fit, and when the focus covers too
-    much for a readable image, keeping its newest strokes that fit at zoom 1."""
+    much for a readable image, keeping its newest strokes that fit at zoom 1. The layout (origin,
+    size, parts) is page's, default strokes, so region coordinates and parts match the page's
+    images even when strokes leaves some ink out."""
     hd = _header(info, ink)
     g1 = _geometry(1.0)
-    scale, ox, oy, width1, height1, parts = layout(strokes, g1["px_per_inch"], g1["part_height"],
-                                                   g1["margin"], header=hd)
+    scale, ox, oy, width1, height1, parts = layout(strokes if page is None else page, g1["px_per_inch"],
+                                                   g1["part_height"], g1["margin"], header=hd)
     in_parts = sorted({int(((y - oy) * scale) // g1["part_height"]) + 1 for st in focus for _, y in st.points})
 
     def box(group):
@@ -699,7 +725,7 @@ def _closeup(strokes, focus, info: dict, ink, zoom: float, look: Look) -> dict:
     r = ppi / BASE_PPI
     w, h = max(1, round((bx2 - bx1) * r)), max(1, round((by2 - by1) * r))
     data = render_window(strokes, round(bx1 * r), round(by1 * r), w, h, ppi, hd,
-                         min_width_px=1.0 if r < 1 else 1 / 3, look=look)
+                         min_width_px=1.0 if r < 1 else 1 / 3, look=look, origin=(ox, oy))
     part = int(by1 // g1["part_height"]) + 1
     top0 = (part - 1) * g1["part_height"]
     return {"png": data, "shown": shown_focus, "parts": parts, "in_parts": in_parts, "zoom": round(r, 2),
@@ -737,7 +763,7 @@ def _changes_result(ink, page: Page | None, info: dict, after: datetime, zoom: f
                                        + (f" The newest ink is from {_iso(latest)}." if latest else ""),
                             "options": opts}))
     # _with_context keeps the new strokes themselves, so they are the focus in every context
-    c = _closeup(_with_context(ink.strokes, set(map(id, new)), context), new, info, ink, zoom, look)
+    c = _closeup(_with_context(ink.strokes, set(map(id, new)), context), new, info, ink, zoom, look, ink.strokes)
     meta = {**info, "since": _iso(after), "new_strokes": len(new), "of_strokes": len(ink.strokes),
             "new_ink_from": _iso(min(st.time for st in c["shown"])), "new_ink_to": _iso(max(st.time for st in new)),
             "parts_with_new_ink": c["in_parts"], "parts": c["parts"], "region": c["region"], "zoom": c["zoom"],
@@ -748,8 +774,6 @@ def _changes_result(ink, page: Page | None, info: dict, after: datetime, zoom: f
         meta["shown"] = (f"newest {len(c['shown'])} of {len(new)} new strokes (too many for one image): the rest "
                          f"are in parts_with_new_ink, or call again with a later since")
     return _with_notice(_common_meta(ink, meta, page), Image(data=c["png"], format="png"))
-
-
 
 
 @_tool
@@ -772,6 +796,18 @@ def get_page_changes(page_id: str = "", since: str = "15m", zoom: float = 1.5, c
 
 
 WATCH_POLL = 2.0  # s between looks at the snapshot
+PROGRESS_EVERY = 10.0  # s between progress notifications while waiting
+
+
+def _progress(ctx: Context | None, done: float, total: float, message: str) -> None:
+    """Sends a progress notification from a tool running in the SDK's worker thread, so clients
+    can show the wait and do not time it out. Does nothing outside a request (tests, export)."""
+    if ctx is None:
+        return
+    try:
+        anyio.from_thread.run(ctx.report_progress, round(done), total, message)
+    except Exception:  # no request, no event loop, or the client went away: progress is optional
+        pass
 
 
 def _incomplete_warning() -> str:
@@ -785,7 +821,7 @@ def _cursor(cursor: str, start: datetime) -> tuple[datetime, datetime]:
     if not cursor.strip():
         return start, start
     try:
-        since, paused = (datetime.fromisoformat(x) for x in cursor.strip().split("|"))
+        since, paused = (_parse_iso(x) for x in cursor.strip().split("|"))
     except ValueError:
         _fail("cursor must be the cursor a wait_for_edits result gave, passed back unchanged (or empty).")
     return since, paused
@@ -798,20 +834,21 @@ def _make_cursor(since: datetime, paused: datetime) -> str:
 @_tool
 def wait_for_edits(page_id: str = "", mode: str = "both", interval_seconds: float = 30, quiet_seconds: float = 20,
                    timeout_seconds: float = 120, cursor: str = "", zoom: float = 1.5, context: str = "grey",
-                   header: bool = True, ink: str = "color", pen_scale: float = 1.0) -> list:
+                   header: bool = True, ink: str = "color", pen_scale: float = 1.0, ctx: Context | None = None) -> list:
     """Watches the user write and returns what they wrote or drew (like get_page_changes), to
     follow their work and give just-in-time feedback: check each step as they go, catch a mistake
     before they build on it, answer when they pause. Call it again and again, passing back the
     result's cursor, so nothing written between calls is missed.
     mode says when a call returns: "interval" every interval_seconds while there is new ink (no
     empty updates), "quiet" when the user pauses for quiet_seconds after writing, "both" (default)
-    whichever comes first. The result's trigger says which: "interval", "pause" or "timeout".
+    whichever comes first. The result's trigger says which: "interval", "pause", "timeout", or
+    "copier_stopped" (it returns early then, with any ink seen so far).
     interval_seconds (5 to 600, default 30) and quiet_seconds (5 to 600, default 20) are raised to
     the copier's copy interval plus 2 s when shorter. timeout_seconds (10 to 900, default 120) is
-    the longest wait (it can run one 2 s poll over). cursor: "" starts from now; otherwise the
-    cursor from the last result, which carries on from where it ended and reports a pause only
-    once. Returns at once if the copier is not running or the page is not cached. It may miss the
-    newest strokes (copy and sync delays). Shared: page_id ("" follows the page being written),
+    the longest wait (it can run one 2 s poll over), with progress notifications meanwhile.
+    cursor: "" starts from now; otherwise the cursor from the last result, which carries on from
+    where it ended and reports a pause only once. Returns at once if the copier is not running or
+    the page is not cached. It may miss the newest strokes (copy and sync delays). Shared: page_id ("" follows the page being written),
     zoom (default 1.5), context, header, ink, pen_scale."""
     _check(mode=mode, interval_seconds=interval_seconds, quiet_seconds=quiet_seconds,
            timeout_seconds=timeout_seconds, zoom=zoom, context=context)
@@ -836,6 +873,7 @@ def wait_for_edits(page_id: str = "", mode: str = "both", interval_seconds: floa
     seen: datetime | None = None   # the newest edit time seen in this call
     seen_at: float | None = None   # when (monotonic) it was seen
     trigger, watched, newest = "timeout", None, None
+    noted = t0  # when progress was last reported
     while True:
         try:
             f, page, info = _resolve(page_id)
@@ -873,6 +911,13 @@ def wait_for_edits(page_id: str = "", mode: str = "both", interval_seconds: floa
             next_mark += interval_seconds  # nothing new at this mark: wait for the next
         if mono >= deadline:
             break
+        if not copier_state()["running"]:
+            trigger = "copier_stopped"
+            break
+        if mono - noted >= PROGRESS_EVERY:
+            noted = mono
+            _progress(ctx, mono - t0, timeout_seconds, f"watching; last edit {_iso(newest)}" if newest
+                      else "watching; no edits yet")
         wake = min(deadline, next_mark) if mode != "quiet" else deadline
         time.sleep(max(0.0, min(WATCH_POLL, wake - time.monotonic())))
     waited = round(time.monotonic() - t0)
@@ -888,7 +933,13 @@ def wait_for_edits(page_id: str = "", mode: str = "both", interval_seconds: floa
     reported = newest if newest and newest >= since else None
     status["cursor"] = _make_cursor(reported + timedelta(seconds=1) if reported else since,
                                     newest if trigger == "pause" else paused_upto)
-    if trigger == "pause":
+    if trigger == "copier_stopped":
+        status["result"] = ("The copier stopped during the wait, so new edits no longer reach the snapshot. Ask the "
+                            "user to start it, then call again with the cursor."
+                            + (" The ink seen before it stopped is below." if reported else ""))
+        if not reported:
+            return _with_notice(status)
+    elif trigger == "pause":
         status["result"] = f"The user paused for at least {quiet_seconds:g} s (last edit {_iso(newest)})."
     elif trigger == "interval":
         status["result"] = (f"{interval_seconds:g} s update while the user writes (last edit {_iso(newest)}). "
@@ -916,11 +967,16 @@ def get_page_versions(page_id: str = "", limit: int = 50, offset: int = 0) -> li
     offset."""
     _check(limit=limit, offset=offset)
     f, page, info = _resolve(page_id)
-    ink_, message = _ink_or_message(f, info)
-    if message:
-        return message
-    n = len(ink_.versions)
-    rows = [{"version": k, "saved": _iso(ink_.versions[k - 1])} for k in range(n, 0, -1)]
+    if f is None:
+        return _ink_or_message(f, info)[1]
+    try:
+        versions = _cachedir().versions(f)  # without drawing the page
+    except FileNotFoundError:
+        _fail("OneNote just moved this page's cache file (out of its tmp folder). Call again.")
+    if not versions:
+        return _with_notice({**info, "message": "This page has no saved versions in the cache."})
+    n = len(versions)
+    rows = [{"version": k, "saved": _iso(versions[k - 1])} for k in range(n, 0, -1)]
     shown, paging = _paged(rows, limit, offset)
     return _with_notice({**info, "versions": n, **paging, "list": shown,
                          "note": f"Version {n} is the current page; 1 is the oldest the cache holds."})
@@ -961,7 +1017,9 @@ def compare_versions(from_version: int, to_version: int = 0, page_id: str = "", 
         meta["message"] = "No ink differs between these versions (typed text and pictures are not compared)."
         return _with_notice(_common_meta(new, meta, page))
     changes = added + removed
-    c = _closeup(_with_context(kept, set(), context) + removed + added, changes, info, new, zoom, look)
+    # laid out over both versions' ink, so erased ink beyond the newer page is drawn too
+    c = _closeup(_with_context(kept, set(), context) + removed + added, changes, info, new, zoom, look,
+                 new.strokes + removed)
     meta |= {"parts_with_changes": c["in_parts"], "parts": c["parts"], "region": c["region"], "zoom": c["zoom"],
              "image_size": c["image_size"],
              "colors": f"green added, red erased (moved ink: both), unchanged {CONTEXT_NOTE[context]}"}
@@ -973,8 +1031,6 @@ def compare_versions(from_version: int, to_version: int = 0, page_id: str = "", 
     common = _common_meta(new, meta, page)
     common.pop("old_version", None)
     return _with_notice(common, Image(data=c["png"], format="png"))
-
-
 
 
 def _sessions(strokes: list, idle: float, part_of) -> list[dict]:
@@ -995,7 +1051,7 @@ def _sessions(strokes: list, idle: float, part_of) -> list[dict]:
 
 
 def _window(since: str, until: str) -> tuple[datetime | None, datetime | None]:
-    after, before = _since(since), _since(until) if until.strip() else None
+    after, before = _since(since), _since(until, "until", end_of_day=True)
     if after and before and before <= after:
         _fail(f"until ({_iso(before)}) must be after since ({_iso(after)}).")
     return after, before
@@ -1124,16 +1180,20 @@ def _export_pages(pages: list[Page], folder: Path, fmt: str, one_file: bool, nam
         manifest = json.loads(mpath.read_text())
     except (OSError, ValueError):
         manifest = {}
-    done = manifest.setdefault("pages", {})
+    done = manifest.setdefault("pages", {})  # "page id format" -> what was written for it
     key = json.dumps(_options(format=fmt, one_file=one_file, zoom=zoom, version=version, look=look), sort_keys=True)
-    titles: dict[tuple, int] = {}
+    # file names as written (cleaned, and APFS ignores case): pages that would share one get an ID suffix
+    names: dict[tuple, int] = {}
+    def name_key(p: Page) -> tuple:
+        return tuple(_safe(x).casefold() for x in (p.notebook, p.section, p.title))
     for p in pages:
-        titles[(p.notebook, p.section, p.title)] = titles.get((p.notebook, p.section, p.title), 0) + 1
+        names[name_key(p)] = names.get(name_key(p), 0) + 1
     g = _geometry(zoom)
-    report = {"written": [], "unchanged": 0, "not_in_cache": [], "no_ink": []}
+    report = {"written": [], "unchanged": 0, "not_in_cache": [], "no_ink": [], "removed_old_files": 0}
+    when = {p.id: _iso(edited.get(p.id)) for p in pages}
 
     def stem(p: Page) -> Path:
-        base = _safe(p.title) + (f" ({p.id[:8]})" if titles[(p.notebook, p.section, p.title)] > 1 else "")
+        base = _safe(p.title) + (f" ({p.id[:8]})" if names[name_key(p)] > 1 else "")
         return folder / _safe(p.notebook) / _safe(p.section) / base
 
     def parts_of(p: Page):
@@ -1155,51 +1215,59 @@ def _export_pages(pages: list[Page], folder: Path, fmt: str, one_file: bool, nam
                                                         g["margin"]), g["px_per_inch"], hd, look=look)
                 for k in range(1, n + 1))
 
-    def unchanged(p: Page, out: list[Path]) -> bool:
-        d = done.get(p.id)
-        return (only_changed and d is not None and d.get("last_modified") == _iso(edited.get(p.id))
-                and d.get("options") == key and all(Path(x).exists() for x in d.get("files", [])) and bool(out or d.get("files")))
+    def entry(p: Page) -> str:
+        return f"{p.id} {fmt}"
+
+    def unchanged(p: Page) -> bool:
+        d = done.get(entry(p))
+        return (only_changed and d is not None and d.get("last_modified") == when[p.id] and d.get("options") == key
+                and bool(d.get("files")) and all(Path(x).exists() for x in d["files"]))
 
     def record(p: Page, out: list[Path]) -> None:
-        done[p.id] = {"title": p.title, "last_modified": _iso(edited.get(p.id)), "options": key,
-                      "files": [str(x) for x in out]}
+        """Notes what was written for p, and removes the files its last export there wrote that this
+        one did not (parts past a page's new end, or names from an old title)."""
+        old = done.get(entry(p), {}).get("files", [])
+        done[entry(p)] = {"title": p.title, "last_modified": when[p.id], "options": key, "files": [str(x) for x in out]}
         report["written"] += [str(x) for x in out]
+        for x in set(old) - {str(y) for y in out}:
+            stale = Path(x)
+            if folder in stale.parents and stale.is_file():
+                stale.unlink()
+                report["removed_old_files"] += 1
 
     if one_file:
-        target = folder / (_safe(name) + "." + fmt if name.strip() else
-                           f"OneNote export {datetime.now():%Y-%m-%d %H%M}.{fmt}")
         if fmt == "png":
             _fail("one_file works with format \"pdf\" or \"txt\"; PNG is one file per part.")
-        if only_changed and all(unchanged(p, []) for p in pages) and target.exists():
+        default = "OneNote export" if only_changed else f"OneNote export {datetime.now():%Y-%m-%d %H%M}"
+        target = folder / ((_safe(name) if name.strip() else default) + "." + fmt)
+        whole = manifest.setdefault("one_files", {})  # file -> the pages in it and the options
+        prior = whole.get(str(target), {})
+        if only_changed and target.exists() and prior.get("options") == key and prior.get("pages") == when:
             report["unchanged"] = len(pages)
         elif fmt == "txt":
             idx = _index()
-            target.write_text("\n\n".join(f"# {p.title}\n({p.notebook} / {p.section}, {_iso(edited.get(p.id))})\n\n"
+            target.write_text("\n\n".join(f"# {p.title}\n({p.notebook} / {p.section}, {when[p.id]})\n\n"
                                           + "\n".join(t for _, t in idx.page_text(p)) for p in pages) + "\n")
-            for p in pages:
-                record(p, [])
             report["written"] = [str(target)]
         else:
             first = True
             for p in pages:
-                imgs = parts_of(p)
-                for im in imgs or ():
+                for im in parts_of(p) or ():
                     im.save(target, "PDF", resolution=g["px_per_inch"], quality=PDF_QUALITY, append=not first)
                     first = False
-                if imgs is not None:
-                    record(p, [])
             report["written"] = [str(target)] if not first else []
+        if report["written"]:
+            whole[str(target)] = {"options": key, "pages": when}
     else:
         for p in pages:
-            base = stem(p)
-            prior = [Path(x) for x in done.get(p.id, {}).get("files", [])]
-            if unchanged(p, prior):
+            if unchanged(p):
                 report["unchanged"] += 1
                 continue
+            base = stem(p)
             base.parent.mkdir(parents=True, exist_ok=True)
             if fmt == "txt":
                 out = [base.with_suffix(".txt")]
-                out[0].write_text(f"{p.title}\n({p.notebook} / {p.section}, {_iso(edited.get(p.id))})\n\n"
+                out[0].write_text(f"{p.title}\n({p.notebook} / {p.section}, {when[p.id]})\n\n"
                                   + "\n".join(t for _, t in _index().page_text(p)) + "\n")
                 record(p, out)
                 continue
@@ -1221,10 +1289,12 @@ def _export_pages(pages: list[Page], folder: Path, fmt: str, one_file: bool, nam
     manifest["updated"] = _iso(datetime.now())
     mpath.write_text(json.dumps(manifest, indent=1))
     report["seconds"] = round(time.monotonic() - t0, 1)
+    if not report["removed_old_files"]:
+        del report["removed_old_files"]
     return report
 
 
-@_tool
+@_tool(annotations=WRITES_FILES)
 def export_pages(page_ids: list[str] | None = None, notebook: str = "", section: str = "", since: str = "",
                  all_pages: bool = False, limit: int = 50, offset: int = 0, format: str = "pdf", folder: str = "",
                  one_file: bool = False, name: str = "", only_changed: bool = False, zoom: float = 1.5,
@@ -1234,7 +1304,9 @@ def export_pages(page_ids: list[str] | None = None, notebook: str = "", section:
     (IDs or titles), and/or notebook, section and since (which narrow page_ids); all_pages=true for
     everything. folder (default ~/OneNote Exports, inside the home folder) gets notebook/section
     subfolders; one_file=true writes one PDF or txt file named name. only_changed=true skips pages
-    unchanged since the last export there with the same options. Shared:
+    unchanged since the last export there with the same options (with one_file, the whole file,
+    named "OneNote export" unless name is given), and re-exporting a page removes its old files
+    there that are no longer needed (parts past its end, an old title's). Shared:
     limit (default 50), offset, zoom (default 1.5), version, header, ink, pen_scale."""
     _check(limit=limit, offset=offset, format=format, zoom=zoom, version=version)
     look = _look(header, ink, pen_scale)

@@ -653,3 +653,123 @@ def test_wait_checks_mode_and_cursor(fast_watch):
         server.wait_for_edits(PAGE_GUID, mode="poll")
     with pytest.raises(ToolError, match="cursor must be the cursor a wait_for_edits result gave"):
         server.wait_for_edits(PAGE_GUID, cursor="yesterday")
+
+
+# ---- audit fixes ------------------------------------------------------------------------------------
+
+def test_hidden_context_keeps_the_page_layout(snap):
+    beat(snap)
+    since = "1980-01-01T00:43:00+00:00"  # only the stroke written at 2600 s, in part 1 of 2
+    grey, hide = (server.get_page_changes(PAGE_GUID, since=since, context=c)[0] for c in ("grey", "hide"))
+    assert grey["parts"] == hide["parts"] == server.get_page_image(PAGE_GUID)[0]["parts"] == 2
+    assert grey["region"] == hide["region"]
+
+
+def test_until_dates_and_messages(snap):
+    beat(snap)
+    with pytest.raises(ToolError, match="^until must be an ISO date"):
+        server.get_page_activity(PAGE_GUID, until="yesterday")
+    out = server.get_page_activity(PAGE_GUID, since="2026-12-07", until="2026-12-07")[0]  # the whole day
+    assert out["until"].startswith("2026-12-07T23:59:59")
+    assert server._since("2026-12-07T10:00:00Z").utcoffset().total_seconds() == 0  # Z, on any Python
+
+
+def test_notice_gives_when_the_snapshot_was_current(snap):
+    stop = datetime.now(timezone.utc).replace(microsecond=0)
+    for f in (snap / "15.0" / "cache").iterdir():  # last copied an hour before the copier stopped
+        os.utime(f, (stop.timestamp() - 3600,) * 2)
+    (snap / "stopped.json").write_text(json.dumps({"signal": "SIGINT", "time": stop.isoformat()}))
+    state = server.copier_state()
+    assert state["current_as_of"] == stop.astimezone().isoformat(timespec="seconds")  # not the older last copy
+    notice = server.status()[0]
+    assert f"these notes are as they were {state['current_as_of_ago']} ({state['current_as_of']})" in notice
+    assert "((" not in notice and "))" not in notice
+    (snap / "stopped.json").write_text(json.dumps({"signal": "PARENT", "time": stop.isoformat()}))
+    assert "stopped because the program that started it ended" in server.status()[0]
+
+
+def test_tools_say_they_only_read(snap):
+    tools = {t.name: t.annotations for t in server.mcp._tool_manager.list_tools()}
+    assert all(a.read_only_hint for n, a in tools.items() if n != "export_pages")
+    assert tools["export_pages"].read_only_hint is False and tools["export_pages"].destructive_hint is False
+
+
+def test_wait_returns_when_the_copier_stops(fast_watch):
+    import threading, time
+
+    def stop():
+        time.sleep(0.3)
+        (fast_watch.parents[2] / "heartbeat.json").unlink()
+    th = threading.Thread(target=stop)
+    th.start()
+    out = server.wait_for_edits(PAGE_GUID, timeout_seconds=20)
+    th.join()
+    status = next(x for x in out if isinstance(x, dict))
+    assert status["trigger"] == "copier_stopped" and status["waited_seconds"] < 5
+
+
+def test_wait_reports_progress(fast_watch, monkeypatch):
+    sent = []
+    monkeypatch.setattr(server, "PROGRESS_EVERY", 0.1)
+    monkeypatch.setattr(server, "_progress", lambda ctx, done, total, message: sent.append((done, total, message)))
+    server.wait_for_edits(PAGE_GUID, mode="quiet", timeout_seconds=0.5)
+    assert sent and sent[-1][1] == 0.5 and "watching" in sent[-1][2]
+
+
+def test_versions_are_listed_without_drawing(snap, monkeypatch):
+    beat(snap)
+    from onenote_mcp import cache
+    monkeypatch.setattr(cache, "read_page", lambda *a, **k: pytest.fail("decoded the page"))
+    out = server.get_page_versions(PAGE_GUID)[0]
+    assert out["versions"] == 2 and [r["version"] for r in out["list"]] == [2, 1]
+
+
+def test_a_file_removed_by_the_copier_is_not_a_crash(snap):
+    beat(snap)
+    c = server._cachedir()
+    f = c.files_for_pages([PAGE_GUID])[PAGE_GUID]
+    f.unlink()
+    assert c.version_time(f) is None and c.guids_in(f, [PAGE_GUID]) == []
+
+
+def test_export_one_file_only_changed_skips_repeats(home):
+    first = server.export_pages(page_ids=[PAGE_GUID], one_file=True, only_changed=True)[0]
+    assert first["files"] == [str(home / "OneNote Exports" / "OneNote export.pdf")]
+    again = server.export_pages(page_ids=[PAGE_GUID], one_file=True, only_changed=True)[0]
+    assert again["files_written"] == 0 and again["unchanged"] == 1
+    assert server.export_pages(page_ids=[PAGE_GUID], one_file=True, only_changed=True, ink="black")[0]["files_written"] == 1
+
+
+def test_export_removes_parts_a_page_no_longer_has(home, monkeypatch):
+    folder = home / "OneNote Exports" / "Fixture notebook" / "Fixture section"
+    server.export_pages(page_ids=[PAGE_GUID], format="png")
+    assert (folder / "Fixture page - part 2.png").exists()
+    monkeypatch.setattr(server, "BASE_PART", 5000)  # taller parts: the page now fits in one
+    out = server.export_pages(page_ids=[PAGE_GUID], format="png")[0]
+    assert out["removed_old_files"] == 1 and not (folder / "Fixture page - part 2.png").exists()
+    assert (folder / "Fixture page - part 1.png").exists()
+
+
+def test_export_names_that_differ_only_in_case_do_not_collide(home, monkeypatch):
+    from onenote_mcp.searchindex import SearchIndex
+    real = SearchIndex.pages
+
+    def pages(self):
+        out = real(self)
+        out[1].title = "FIXTURE page"  # the other page, same name on a case-insensitive disk
+        return out
+    monkeypatch.setattr(SearchIndex, "pages", pages)
+    out = server.export_pages(section="fixture", format="txt")[0]
+    assert out["files_written"] == 2 and len({f.lower() for f in out["files"]}) == 2
+
+
+def test_search_wildcards_match_themselves(snap):
+    beat(snap)
+    import sqlite3
+    db = next((snap / "15.0" / "FullTextSearchIndex").glob("*.db"))
+    con = sqlite3.connect(db)
+    con.execute("INSERT INTO PageElements (GOID, Text, Jcid, EntityRowId) VALUES ('{E}{1}', 'x_1 and 50% ÉCOLE', 393230, 3)")
+    con.commit()
+    con.close()
+    assert server.search("x_1")[0]["count"] == 1 and server.search("x1")[0]["count"] == 0
+    assert server.search("50%")[0]["count"] == 1 and server.search("école")[0]["count"] == 1

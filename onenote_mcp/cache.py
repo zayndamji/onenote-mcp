@@ -372,21 +372,33 @@ def _stroke(ob: Obj, index: dict[int, set[int]], parsed: dict[int, Obj], box=Non
     return Stroke(points, color, width, pressure)
 
 
+def _versions(b: bytes, parsed: dict[int, Obj]) -> dict[int, Obj]:
+    """One page node per saved version, by its LastModifiedTime (ties: the one with more links)."""
+    by_time: dict[int, Obj] = {}
+    for o in page_nodes(b, parsed):
+        t = o.props.get(LAST_MODIFIED, 0)
+        if t not in by_time or len(o.oids) > len(by_time[t].oids):
+            by_time[t] = o
+    return by_time
+
+
+def page_versions(path: Path) -> list[datetime]:
+    """The saved versions' times, oldest first, numbered as read_page numbers them, without
+    drawing the page (about a third quicker)."""
+    b = path.read_bytes()
+    return [_when(t) for t in sorted(_versions(b, build_index(b)[1]))]
+
+
 def read_page(path: Path, version: int = 0) -> PageInk:
     """The page as drawn at a saved version: 1 is the oldest, 0 (default) the newest. Raises
     ValueError for a version the file does not have."""
     b = path.read_bytes()
     index, parsed = build_index(b)
-    pages = page_nodes(b, parsed)
-    if not pages:
+    by_time = _versions(b, parsed)
+    if not by_time:
         if version:
             raise ValueError("this page has no saved versions in the cache")
         return PageInk(path.name, None, None, [], 0)
-    by_time: dict[int, Obj] = {}  # one page node per saved version (ties: more links)
-    for o in pages:
-        t = o.props.get(LAST_MODIFIED, 0)
-        if t not in by_time or len(o.oids) > len(by_time[t].oids):
-            by_time[t] = o
     times = sorted(by_time)
     if not 0 <= version <= len(times):
         raise ValueError(f"version must be from 1 to {len(times)}, or 0 for the newest")
@@ -505,36 +517,43 @@ def _locked(fn):
 class CacheDir:
     """A cache folder (the copier's mirror of 15.0/cache). Results are memoized per file
     by size and modification time, so only files the copier refreshed are read again.
-    Tool calls run in threads and the copier changes files under them, so every public method
-    holds one lock."""
+    Tool calls run in threads and the copier changes files under them, so the bookkeeping is
+    under one lock; decoding a page (seconds for a long one) is not, so other calls go on."""
 
     def __init__(self, folder: Path):
         self.folder = folder
+        self._prefix = len(str(folder)) + 1
         self._lock = threading.RLock()
         self._sig: dict[str, tuple[int, int]] = {}
         self._has_page: dict[str, bool] = {}
         self._values: dict[str, set[bytes]] = {}  # 16-byte values (GUIDs) in a page file
         self._version: dict[str, datetime | None] = {}
+        self._versions: dict[str, list[datetime]] = {}
         self._pages: OrderedDict[tuple[str, int], PageInk] = OrderedDict()  # (file, version), least recent first
+        self._decoding: dict[tuple[str, int], threading.Lock] = {}  # one decode per page at a time
         self._gen = 0  # bumped whenever a file changes
         self._missing: dict[str, int] = {}  # page GUID -> generation in which no file had it
+        self._by_guid: tuple[int, dict[bytes, list[Path]]] | None = None  # (generation, GUID -> page files)
 
     def _key(self, f: Path) -> str:
         """The file's path in the cache folder, like "000000GD.bin" or "tmp/000000GF.bin"."""
-        return f.relative_to(self.folder).as_posix()
+        return str(f)[self._prefix:]
 
     def _signature(self, f: Path) -> tuple[int, int]:
         st = f.stat()
         return st.st_size, st.st_mtime_ns
 
     def _fresh(self, f: Path) -> bool:
+        """Whether the memos for f still hold; if not, forgets them. Raises FileNotFoundError when
+        the copier removed f."""
+        key = self._key(f)
         sig = self._signature(f)
-        if self._sig.get(self._key(f)) != sig:
-            self._sig[self._key(f)] = sig
-            for memo in (self._has_page, self._values, self._version):
-                memo.pop(self._key(f), None)
-            for key in [k for k in self._pages if k[0] == self._key(f)]:
-                del self._pages[key]
+        if self._sig.get(key) != sig:
+            self._sig[key] = sig
+            for memo in (self._has_page, self._values, self._version, self._versions):
+                memo.pop(key, None)
+            for k in [k for k in self._pages if k[0] == key]:
+                del self._pages[k]
             self._gen += 1
             return False
         return True
@@ -551,17 +570,18 @@ class CacheDir:
     def page_files(self) -> list[Path]:
         out = []
         for f in self.files():
+            key = self._key(f)
             try:
                 self._fresh(f)
-                b = f.read_bytes() if self._key(f) not in self._has_page else None
+                b = f.read_bytes() if key not in self._has_page else None
             except FileNotFoundError:  # moved or removed by the copier since the listing
                 continue
             if b is not None:
-                self._has_page[self._key(f)] = has_page_node(b)
-                if self._has_page[self._key(f)]:
-                    self._values[self._key(f)] = set(GUID_VALUE.findall(b))
-                    self._version[self._key(f)] = version_time(b)
-            if self._has_page[self._key(f)]:
+                self._has_page[key] = has_page_node(b)
+                if self._has_page[key]:
+                    self._values[key] = set(GUID_VALUE.findall(b))
+                    self._version[key] = version_time(b)
+            if self._has_page[key]:
                 out.append(f)
         return out
 
@@ -570,10 +590,16 @@ class CacheDir:
         """Each page's own cache file, for the pages that have one, in one pass. If two files hold
         a page (one in tmp/ while OneNote moves it), the one with the newer version wins."""
         files = self.page_files()
+        if self._by_guid is None or self._by_guid[0] != self._gen:
+            wanted: dict[bytes, list[Path]] = {}
+            for f in files:
+                for v in self._values[self._key(f)]:
+                    wanted.setdefault(v, []).append(f)
+            self._by_guid = (self._gen, wanted)
+        by_guid = self._by_guid[1]
         out = {}
         for g in page_guids:
-            needle = uuid.UUID(g).bytes_le
-            found = [f for f in files if needle in self._values[self._key(f)]]
+            found = by_guid.get(uuid.UUID(g).bytes_le)
             if found:
                 out[g] = max(found, key=lambda f: self._version[self._key(f)] or EPOCH_1980)
         return out
@@ -585,35 +611,79 @@ class CacheDir:
         if f or self._missing.get(page_guid) == self._gen:
             return f
         needle = uuid.UUID(page_guid).bytes_le  # in case the GUID is stored some other way
-        f = next((f for f in self.page_files() if needle in f.read_bytes()), None)
-        if f is None:
-            self._missing[page_guid] = self._gen
-        return f
+        for f in self.page_files():
+            try:
+                if needle in f.read_bytes():
+                    return f
+            except FileNotFoundError:
+                continue
+        self._missing[page_guid] = self._gen
+        return None
 
     @_locked
     def version_time(self, f: Path) -> datetime | None:
-        if not self._fresh(f) or self._key(f) not in self._version:
-            self._version[self._key(f)] = version_time(f.read_bytes())
+        """The page's newest saved version time, or None if the copier just removed the file."""
+        try:
+            if not self._fresh(f) or self._key(f) not in self._version:
+                self._version[self._key(f)] = version_time(f.read_bytes())
+        except FileNotFoundError:
+            return None
         return self._version[self._key(f)]
 
-    @_locked
+    def versions(self, f: Path) -> list[datetime]:
+        """Saved version times, oldest first (as PageInk.versions), without drawing the page."""
+        with self._lock:
+            self._fresh(f)
+            key = self._key(f)
+            if key in self._versions:
+                return self._versions[key]
+            drawn = next((ink for (k, _), ink in self._pages.items() if k == key), None)
+            if drawn:
+                return drawn.versions
+            sig = self._sig[key]
+        times = page_versions(f)
+        with self._lock:
+            if self._sig.get(key) == sig:
+                self._versions[key] = times
+        return times
+
     def page(self, f: Path, version: int = 0) -> PageInk:
-        self._fresh(f)
-        key = (self._key(f), version)
-        if key in self._pages:
-            self._pages.move_to_end(key)
-        else:
-            self._pages[key] = read_page(f, version)
-            while len(self._pages) > MAX_DECODED:
-                self._pages.popitem(last=False)
-        return self._pages[key]
+        """The page as drawn at a version (0 the newest), memoized. Decoding runs outside the
+        lock, one decode per page and version at a time. Raises FileNotFoundError when the copier
+        removed f, ValueError for a version the page does not have."""
+        with self._lock:
+            self._fresh(f)
+            key = (self._key(f), version)
+            if key in self._pages:
+                self._pages.move_to_end(key)
+                return self._pages[key]
+            gate = self._decoding.setdefault(key, threading.Lock())
+        with gate:
+            with self._lock:
+                if key in self._pages:  # another call decoded it meanwhile
+                    return self._pages[key]
+                sig = self._sig.get(key[0])
+            try:
+                ink = read_page(f, version)
+            finally:
+                with self._lock:
+                    self._decoding.pop(key, None)
+            with self._lock:
+                if self._sig.get(key[0]) == sig:  # still the file that was read
+                    self._pages[key] = ink
+                    while len(self._pages) > MAX_DECODED:
+                        self._pages.popitem(last=False)
+        return ink
 
     @_locked
     def guids_in(self, f: Path, guids: list[str]) -> list[str]:
-        if self._fresh(f) and self._key(f) in self._values:
-            values = self._values[self._key(f)]
-            found = [g for g in guids if uuid.UUID(g).bytes_le in values]
-            if found:
-                return found
-        b = f.read_bytes()
+        try:
+            if self._fresh(f) and self._key(f) in self._values:
+                values = self._values[self._key(f)]
+                found = [g for g in guids if uuid.UUID(g).bytes_le in values]
+                if found:
+                    return found
+            b = f.read_bytes()
+        except FileNotFoundError:
+            return []
         return [g for g in guids if uuid.UUID(g).bytes_le in b]

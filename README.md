@@ -91,7 +91,7 @@ Options work the same in every tool that takes them, with one range each (`statu
 | Option | Tools | Meaning |
 | --- | --- | --- |
 | `page_id` | every page tool | A page ID, a page title (exact, or a unique part), or empty for the page you are writing on |
-| `notebook`, `section`, `since` | list tools, search, export, activity | Filters: name contains, and edited since a date, a time or a time ago (`15m`, `2h`, `3d`); activity also takes `until` |
+| `notebook`, `section`, `since` | list tools, search, export, activity | Filters: name contains, and edited since a date, a time or a time ago (`15m`, `2h`, `3d`); activity also takes `until`, where a date alone means through that day |
 | `limit`, `offset` | list tools, search, versions, export | Paging, `limit` 1 to 500 |
 | `part`, `last_part` | image tools | Letter-size slices: 1 is the first, -1 the last |
 | `zoom` | image tools, export | 1 to 3, 1 is 100 pixels per inch |
@@ -102,7 +102,7 @@ Options work the same in every tool that takes them, with one range each (`statu
 
 ### Exporting
 
-`export_pages` and the `onenote-export` command do the same thing: PDF (one page per letter-size part), PNG (one image per part) or text, into `~/OneNote Exports/<notebook>/<section>/` or another folder in your home folder, or all in one file. With `--only-changed` (`only_changed=true`) a repeat export skips pages that have not changed, so it is quick enough to run often.
+`export_pages` and the `onenote-export` command do the same thing: PDF (one page per letter-size part), PNG (one image per part) or text, into `~/OneNote Exports/<notebook>/<section>/` or another folder in your home folder, or all in one file. With `--only-changed` (`only_changed=true`) a repeat export skips pages that have not changed, so it is quick enough to run often; with `--one-file` it rewrites the file only when a page in it changed. Re-exporting a page removes its files there that are no longer needed, such as parts past its new end.
 
 ```sh
 .venv/bin/onenote-export --section "Biology" --since 7d

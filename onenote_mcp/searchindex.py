@@ -68,6 +68,8 @@ class SearchIndex:
 
     def _connect(self, db: Path) -> sqlite3.Connection:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        # SQLite's lower() only knows ASCII: "É" would not match "é"
+        con.create_function("ulower", 1, lambda t: t.lower() if isinstance(t, str) else t, deterministic=True)
         try:
             v = con.execute("SELECT SchemaVersion FROM Metadata").fetchone()
             if v and v[0] != KNOWN_SCHEMA:
@@ -112,7 +114,7 @@ class SearchIndex:
         """Pages ranked by how many query words they contain (in the title, typed text or, with
         handwriting, any of OneNote's handwriting guesses), then by where the words were found.
         Matching is case-insensitive substring per word."""
-        words = [w for w in query.lower().split() if w.replace("%", "").replace("_", "")]
+        words = list(dict.fromkeys(query.lower().split()))
         if not words:
             return []
         pages = {(p.db, p.rowid): p for p in self.pages()}
@@ -125,11 +127,13 @@ class SearchIndex:
             con = self._connect(db)
             try:
                 for w in words:
-                    like = f"%{w.replace('%', '').replace('_', '')}%"
-                    for rowid, in con.execute("SELECT rowid FROM Entities WHERE Type = 1 AND lower(Title) LIKE ?", (like,)):
+                    # % and _ are LIKE wildcards: escaped, so they match themselves
+                    like = "%" + w.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+                    for rowid, in con.execute("SELECT rowid FROM Entities WHERE Type = 1 AND ulower(Title) LIKE ? "
+                                              "ESCAPE '\\'", (like,)):
                         found.setdefault((db, rowid), {}).setdefault(w, set()).add("title")
                     q = (f"SELECT EntityRowId, rowid, Jcid FROM PageElements WHERE Jcid IN ({','.join('?' * len(jcids))}) "
-                         "AND lower(Text) LIKE ? ORDER BY rowid")
+                         "AND ulower(Text) LIKE ? ESCAPE '\\' ORDER BY rowid")
                     for erow, elem, jcid in con.execute(q, (*jcids, like)):
                         kind = jcids[jcid]
                         found.setdefault((db, erow), {}).setdefault(w, set()).add(kind)

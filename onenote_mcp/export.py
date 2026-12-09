@@ -64,6 +64,8 @@ def main(argv: list[str] | None = None) -> int:
             print("  " + f)
         if item.get("files_note"):
             print("  " + item["files_note"])
+        if item.get("removed_old_files"):
+            print(f"{item['removed_old_files']} old file(s) from earlier exports of these pages removed")
         for key, label in (("not_in_cache", "not in OneNote's cache on this Mac"), ("no_ink", "no ink")):
             if item[key]:
                 print(f"{len(item[key])} skipped, {label}: " + ", ".join(item[key][:10])

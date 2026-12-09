@@ -123,12 +123,15 @@ class Look:
 
 def render_image(strokes: list[Stroke], left: int, top: int, width: int, height: int,
                  px_per_inch: int = 100, header: Header | None = None, min_width_px: float = 1 / SUPERSAMPLE,
-                 look: Look | None = None) -> Image.Image:
+                 look: Look | None = None, origin: tuple[float, float] | None = None) -> Image.Image:
     """Any rectangle of the page as an RGB image. left and top are pixels at px_per_inch from the
     page origin that layout() uses, so a part is the window (0, (part - 1) * part_height).
-    min_width_px keeps strokes at least that wide, so ink stays visible in small images."""
+    min_width_px keeps strokes at least that wide, so ink stays visible in small images.
+    origin (page units) is the layout origin to use when strokes are only some of the page's."""
     look = look or Look()
     scale, ox, oy, *_ = layout(strokes, px_per_inch, header=header)
+    if origin is not None:
+        ox, oy = origin
     k = SUPERSAMPLE
     width, height = max(1, width), max(1, height)
     img = Image.new("RGB", (width * k, height * k), "white")
@@ -162,9 +165,9 @@ def png(img: Image.Image) -> bytes:
 
 def render_window(strokes: list[Stroke], left: int, top: int, width: int, height: int,
                   px_per_inch: int = 100, header: Header | None = None, min_width_px: float = 1 / SUPERSAMPLE,
-                  look: Look | None = None) -> bytes:
+                  look: Look | None = None, origin: tuple[float, float] | None = None) -> bytes:
     """render_image as PNG bytes."""
-    return png(render_image(strokes, left, top, width, height, px_per_inch, header, min_width_px, look))
+    return png(render_image(strokes, left, top, width, height, px_per_inch, header, min_width_px, look, origin))
 
 
 def part_window(strokes: list[Stroke], part: int, px_per_inch: int = 100, part_height: int = 1100,

@@ -83,7 +83,7 @@ The status line shows `↻ copying…` for half a second, then `✓ copied` with
 | `compare_versions` | What changed between two versions of a page: added ink green, erased ink red |
 | `get_page_activity` | When you worked on a page: writing sessions, active minutes, the parts you wrote on |
 | `get_activity` | What you worked on across pages in a time, most active first, with minutes per day |
-| `wait_for_edits` | Waits until you write and then pause for `quiet_seconds`, and returns what you wrote; it may miss the newest strokes |
+| `wait_for_edits` | Follows your writing: returns what you wrote every `interval_seconds`, when you pause for `quiet_seconds`, or both (`mode`); pass back its `cursor` so nothing is missed between calls. It may miss the newest strokes |
 | `export_pages` | Saves pages as PDF, PNG or text files, by default in `~/OneNote Exports` |
 
 Options work the same in every tool that takes them, with one range each (`status` lists them):

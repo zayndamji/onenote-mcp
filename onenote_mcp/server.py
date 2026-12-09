@@ -141,12 +141,13 @@ BOUNDS: dict[str, tuple[float, float | None]] = {
     "limit": (1, 500), "offset": (0, None), "version": (0, None),
     "zoom": (1.0, 3.0), "pen_scale": (0.25, 4.0),
     "max_side": (400, 3000), "columns": (0, 20),
-    "quiet_seconds": (5, 600), "timeout_seconds": (10, 900), "idle_minutes": (1, 240),
+    "quiet_seconds": (5, 600), "interval_seconds": (5, 600), "timeout_seconds": (10, 900), "idle_minutes": (1, 240),
 }
 CHOICES: dict[str, tuple[str, ...]] = {
     "ink": ("color", "black"),        # pen colours, or all ink black
     "context": ("grey", "hide", "color"),  # earlier ink around changes
     "format": ("pdf", "png", "txt"),  # export_pages
+    "mode": ("both", "interval", "quiet"),  # wait_for_edits: when a call returns
 }
 
 
@@ -779,20 +780,41 @@ def _incomplete_warning() -> str:
             f"{60 / per_min:g} s, and iPad ink arrives after it syncs")
 
 
+def _cursor(cursor: str, start: datetime) -> tuple[datetime, datetime]:
+    """(report ink from, pauses already reported up to) from a cursor a result gave, or start."""
+    if not cursor.strip():
+        return start, start
+    try:
+        since, paused = (datetime.fromisoformat(x) for x in cursor.strip().split("|"))
+    except ValueError:
+        _fail("cursor must be the cursor a wait_for_edits result gave, passed back unchanged (or empty).")
+    return since, paused
+
+
+def _make_cursor(since: datetime, paused: datetime) -> str:
+    return f"{since.isoformat(timespec='microseconds')}|{paused.isoformat(timespec='microseconds')}"
+
+
 @_tool
-def wait_for_edits(page_id: str = "", quiet_seconds: float = 20, timeout_seconds: float = 120, zoom: float = 1.5,
-                   context: str = "grey", header: bool = True, ink: str = "color", pen_scale: float = 1.0) -> list:
-    """Waits for the user to write, then pause, and returns what they wrote or drew since the call
-    began (like get_page_changes). Use it to follow their work and give just-in-time feedback:
-    check each step as they finish it, catch a mistake before they build on it, answer when they
-    pause. quiet_seconds (5 to 600, default 20; raised to the copier's interval plus 2 s when
-    shorter) is the pause: no new edit seen for that long. timeout_seconds (10 to 900, default 120)
-    is the longest wait; it returns then with the work so far ("still writing") or "no edits", and
-    can run one 2 s poll over: call again to keep watching. Returns at once if the copier is not
-    running or the page is not cached. It may miss the newest strokes (copy and sync delays).
-    Shared: page_id ("" follows the page being written), zoom (default 1.5), context, header, ink,
-    pen_scale."""
-    _check(quiet_seconds=quiet_seconds, timeout_seconds=timeout_seconds, zoom=zoom, context=context)
+def wait_for_edits(page_id: str = "", mode: str = "both", interval_seconds: float = 30, quiet_seconds: float = 20,
+                   timeout_seconds: float = 120, cursor: str = "", zoom: float = 1.5, context: str = "grey",
+                   header: bool = True, ink: str = "color", pen_scale: float = 1.0) -> list:
+    """Watches the user write and returns what they wrote or drew (like get_page_changes), to
+    follow their work and give just-in-time feedback: check each step as they go, catch a mistake
+    before they build on it, answer when they pause. Call it again and again, passing back the
+    result's cursor, so nothing written between calls is missed.
+    mode says when a call returns: "interval" every interval_seconds while there is new ink (no
+    empty updates), "quiet" when the user pauses for quiet_seconds after writing, "both" (default)
+    whichever comes first. The result's trigger says which: "interval", "pause" or "timeout".
+    interval_seconds (5 to 600, default 30) and quiet_seconds (5 to 600, default 20) are raised to
+    the copier's copy interval plus 2 s when shorter. timeout_seconds (10 to 900, default 120) is
+    the longest wait (it can run one 2 s poll over). cursor: "" starts from now; otherwise the
+    cursor from the last result, which carries on from where it ended and reports a pause only
+    once. Returns at once if the copier is not running or the page is not cached. It may miss the
+    newest strokes (copy and sync delays). Shared: page_id ("" follows the page being written),
+    zoom (default 1.5), context, header, ink, pen_scale."""
+    _check(mode=mode, interval_seconds=interval_seconds, quiet_seconds=quiet_seconds,
+           timeout_seconds=timeout_seconds, zoom=zoom, context=context)
     look = _look(header, ink, pen_scale)
     if not copier_state()["running"]:
         return _with_notice("The copier is not running, so no new edits can reach the snapshot: nothing to "
@@ -802,16 +824,18 @@ def wait_for_edits(page_id: str = "", quiet_seconds: float = 20, timeout_seconds
         if f is None:
             return _with_notice({**info, "message": "This page is not in OneNote's cache on this Mac, so its edits "
                                  "cannot be seen. Open it once in OneNote, then call again."})
-    # A pause shorter than the copier's interval can fall between two copies while the user writes.
-    asked = quiet_seconds
-    quiet_seconds = max(quiet_seconds, 60 / (max_per_minute() or 12) + WATCH_POLL)
     started = datetime.now().astimezone()
+    since, paused_upto = _cursor(cursor, started)
+    # A gap shorter than the copier's interval can fall between two copies while the user writes.
+    least = 60 / (max_per_minute() or 12) + WATCH_POLL
+    asked = {"interval_seconds": interval_seconds, "quiet_seconds": quiet_seconds}
+    interval_seconds, quiet_seconds = max(interval_seconds, least), max(quiet_seconds, least)
     t0 = time.monotonic()
     deadline = t0 + timeout_seconds
-    seen_edit: datetime | None = None   # the newest edit time seen so far
-    changed_at: float | None = None     # when (monotonic) a newer edit was last seen
-    watched = None  # (file, page, info) where the newest edit was seen
-    quiet_for = None
+    next_mark = t0 + interval_seconds
+    seen: datetime | None = None   # the newest edit time seen in this call
+    seen_at: float | None = None   # when (monotonic) it was seen
+    trigger, watched, newest = "timeout", None, None
     while True:
         try:
             f, page, info = _resolve(page_id)
@@ -823,43 +847,65 @@ def wait_for_edits(page_id: str = "", quiet_seconds: float = 20, timeout_seconds
                 ink_ = _cachedir().page(f)
             except FileNotFoundError:  # moved out of cache/tmp: look again
                 pass
+        fresh = False
         if ink_ is not None:
             times = [st.time for st in ink_.strokes if st.time] + ([ink_.last_edit] if ink_.last_edit else [])
             newest = max(times) if times else None
-            if newest and newest >= started and (seen_edit is None or newest > seen_edit
-                                                 or (watched and f != watched[0])):
-                seen_edit, changed_at, watched = newest, time.monotonic(), (f, page, info)
-        now_wall = datetime.now().astimezone()
-        # An edit time ahead of this Mac's clock (another device's) says nothing about the pause:
-        # then only the time since a new edit was last seen counts.
-        quiet_for = None if changed_at is None else min(
-            time.monotonic() - changed_at,
-            (now_wall - seen_edit).total_seconds() if seen_edit <= now_wall else float("inf"))
-        if quiet_for is not None and quiet_for >= quiet_seconds or time.monotonic() >= deadline:
+            if newest and (seen is None or newest > seen or (watched and f != watched[0])):
+                seen, seen_at = newest, time.monotonic()
+            fresh = bool(newest and newest >= since)
+            if fresh or watched is None:
+                watched = (f, page, info)
+        now = datetime.now().astimezone()
+        mono = time.monotonic()
+        if mode in ("quiet", "both") and newest and newest > paused_upto:
+            # Paused: no newer edit seen for quiet_seconds, and the newest edit that old. An edit
+            # time ahead of this Mac's clock (another device's) leaves only the first test.
+            idle = min(mono - seen_at if seen_at else float("inf"),
+                       (now - newest).total_seconds() if newest <= now else float("inf"))
+            if idle >= quiet_seconds:
+                trigger = "pause"
+                break
+        if mode in ("interval", "both") and mono >= next_mark:
+            if fresh:
+                trigger = "interval"
+                break
+            next_mark += interval_seconds  # nothing new at this mark: wait for the next
+        if mono >= deadline:
             break
-        time.sleep(max(0.0, min(WATCH_POLL, deadline - time.monotonic())))
+        wake = min(deadline, next_mark) if mode != "quiet" else deadline
+        time.sleep(max(0.0, min(WATCH_POLL, wake - time.monotonic())))
     waited = round(time.monotonic() - t0)
-    status = {"watched_since": _iso(started), "waited_seconds": waited, "quiet_seconds": quiet_seconds,
+    status = {"mode": mode, "trigger": trigger, "waited_seconds": waited, "since": _iso(since),
               "may_be_incomplete": _incomplete_warning()}
-    if quiet_seconds > asked:
-        status["quiet_note"] = (f"quiet_seconds was raised from {asked:g} to {quiet_seconds:g}: a shorter pause "
-                                f"can fall between two of the copier's copies while the user is still writing.")
-    if seen_edit is None:
-        status["result"] = (f"No edits in {waited} s on " + (f"\"{info.get('title')}\"" if page_id.strip() else "any page")
-                            + ". Call again to keep watching.")
-        return _with_notice(status)
-    if quiet_for is not None and quiet_for >= quiet_seconds:
-        status["result"] = (f"The user edited, then paused for at least {quiet_seconds:g} s (last edit "
-                            f"{_iso(seen_edit)}).")
-    else:
+    for k, v in asked.items():
+        used = interval_seconds if k == "interval_seconds" else quiet_seconds
+        if (mode != "quiet" or k == "quiet_seconds") and (mode != "interval" or k == "interval_seconds"):
+            status[k] = used
+            if used > v:
+                status[k + "_note"] = (f"raised from {v:g}: a shorter gap can fall between two of the copier's "
+                                       f"copies while the user is still writing")
+    reported = newest if newest and newest >= since else None
+    status["cursor"] = _make_cursor(reported + timedelta(seconds=1) if reported else since,
+                                    newest if trigger == "pause" else paused_upto)
+    if trigger == "pause":
+        status["result"] = f"The user paused for at least {quiet_seconds:g} s (last edit {_iso(newest)})."
+    elif trigger == "interval":
+        status["result"] = (f"{interval_seconds:g} s update while the user writes (last edit {_iso(newest)}). "
+                            "Call again with the cursor to keep following.")
+    elif reported:
         status["result"] = (f"The user was still writing when the wait ended after {waited} s (last edit "
-                            f"{_iso(seen_edit)}): this shows their work so far. Call again to see the rest.")
+                            f"{_iso(newest)}). Call again with the cursor to see the rest.")
+    else:
+        status["result"] = (f"No edits in {waited} s on " + (f"\"{info.get('title')}\"" if page_id.strip() else "any page")
+                            + ". Call again with the cursor to keep watching.")
+        return _with_notice(status)
     f, page, info = watched
     try:
         ink_ = _cachedir().page(f)
     except FileNotFoundError:
         _fail("OneNote just moved the page's cache file (out of its tmp folder). Call again.")
-    return _changes_result(ink_, page, info, started, zoom, context, look, status)
+    return _changes_result(ink_, page, info, since, zoom, context, look, status)
 
 
 @_tool

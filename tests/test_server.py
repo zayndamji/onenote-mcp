@@ -316,6 +316,7 @@ def fast_watch(snap, monkeypatch):
     monkeypatch.setattr(server, "WATCH_POLL", 0.05)
     monkeypatch.setitem(server.BOUNDS, "quiet_seconds", (0.1, 600))
     monkeypatch.setitem(server.BOUNDS, "timeout_seconds", (0.1, 900))
+    monkeypatch.setitem(server.BOUNDS, "interval_seconds", (0.1, 600))
     monkeypatch.setattr(server, "max_per_minute", lambda: 6000)  # a copy every 10 ms
     beat(snap)
     return snap / "15.0" / "cache" / "00000010.bin"
@@ -346,7 +347,7 @@ def test_wait_for_edits_returns_after_the_user_pauses(fast_watch):
     out = server.wait_for_edits(PAGE_GUID, quiet_seconds=0.5, timeout_seconds=20)
     th.join()
     meta = out[0]
-    assert "then paused for at least 0.5 s" in meta["result"] and meta["new_strokes"] == 1
+    assert "paused for at least 0.5 s" in meta["result"] and meta["trigger"] == "pause" and meta["new_strokes"] == 1
     assert meta["may_be_incomplete"].startswith("may miss the newest strokes")
     assert isinstance(out[-1], Image)
     assert meta["waited_seconds"] < 10
@@ -382,13 +383,14 @@ def test_wait_for_edits_ends_when_an_edit_time_is_ahead_of_this_clock(fast_watch
     th.start()
     out = server.wait_for_edits(PAGE_GUID, quiet_seconds=0.5, timeout_seconds=20)
     th.join()
-    assert "then paused" in out[0]["result"] and out[0]["waited_seconds"] < 10
+    assert "paused" in out[0]["result"] and out[0]["waited_seconds"] < 10
 
 
 def test_wait_for_edits_waits_at_least_one_copy_interval(fast_watch, monkeypatch):
     monkeypatch.setattr(server, "max_per_minute", lambda: 6)  # a copy every 10 s
-    out = server.wait_for_edits(PAGE_GUID, quiet_seconds=5, timeout_seconds=0.3)
-    assert out[0]["quiet_seconds"] > 10 and "raised from 5" in out[0]["quiet_note"]
+    out = server.wait_for_edits(PAGE_GUID, quiet_seconds=5, interval_seconds=6, timeout_seconds=0.3)
+    assert out[0]["quiet_seconds"] > 10 and "raised from 5" in out[0]["quiet_seconds_note"]
+    assert out[0]["interval_seconds"] > 10 and "raised from 6" in out[0]["interval_seconds_note"]
 
 
 # ---- consistent options ----------------------------------------------------------------------------
@@ -604,3 +606,50 @@ def test_status_shows_the_copier_run(snap):
     out = server.status()[0]
     assert out["copies_per_minute"] == 12 and out["copier_run"]["copies"] == 7
     assert out["copier_run"]["bytes_written"] == 4096 and out["copier_run"]["last_change_ago"] == "under a minute ago"
+
+
+def test_wait_interval_mode_reports_while_the_user_writes(fast_watch):
+    th = _writer(fast_watch, edits=10, every=0.3)  # writing for 3 s, no pause
+    out = server.wait_for_edits(PAGE_GUID, mode="interval", interval_seconds=1, timeout_seconds=20)
+    meta = out[0]
+    assert meta["trigger"] == "interval" and meta["new_strokes"] == 1 and meta["waited_seconds"] < 3
+    assert "quiet_seconds" not in meta  # not used in interval mode
+    # the cursor carries on: the next call reports only ink after the last report, then the pause
+    nxt = server.wait_for_edits(PAGE_GUID, mode="interval", interval_seconds=1, timeout_seconds=20,
+                                cursor=meta["cursor"])[0]
+    th.join()
+    assert nxt["trigger"] == "interval" and nxt["since"] > meta["since"]
+
+
+def test_wait_both_mode_gives_updates_then_one_pause(fast_watch):
+    th = _writer(fast_watch, edits=4, every=0.3)
+    first = server.wait_for_edits(PAGE_GUID, mode="both", interval_seconds=0.5, quiet_seconds=2, timeout_seconds=20)[0]
+    assert first["trigger"] == "interval"
+    th.join()
+    # the user stopped: the next call (from the cursor) reports the pause, with any ink not yet
+    # reported (a long interval here, so the pause comes first)
+    paused = server.wait_for_edits(PAGE_GUID, mode="both", interval_seconds=30, quiet_seconds=1, timeout_seconds=20,
+                                   cursor=first["cursor"])[0]
+    assert paused["trigger"] == "pause"
+    # and only once: after it, a call waits for new writing
+    again = server.wait_for_edits(PAGE_GUID, mode="both", interval_seconds=0.5, quiet_seconds=1, timeout_seconds=1.5,
+                                  cursor=paused["cursor"])[0]
+    assert again["trigger"] == "timeout" and again["result"].startswith("No edits")
+
+
+def test_wait_cursor_keeps_ink_written_between_calls(fast_watch):
+    import time
+    from .fixtures import make_small_page_file
+    first = server.wait_for_edits(PAGE_GUID, mode="quiet", quiet_seconds=1, timeout_seconds=0.5)[0]
+    time.sleep(1.1)
+    make_small_page_file(fast_watch, t=_now_1980(), saved=_now_1980())  # written while "Claude" was busy
+    beat(fast_watch.parents[2])
+    out = server.wait_for_edits(PAGE_GUID, mode="quiet", quiet_seconds=1, timeout_seconds=20, cursor=first["cursor"])
+    assert out[0]["trigger"] == "pause" and out[0]["new_strokes"] == 1
+
+
+def test_wait_checks_mode_and_cursor(fast_watch):
+    with pytest.raises(ToolError, match="mode must be one of 'both', 'interval', 'quiet'"):
+        server.wait_for_edits(PAGE_GUID, mode="poll")
+    with pytest.raises(ToolError, match="cursor must be the cursor a wait_for_edits result gave"):
+        server.wait_for_edits(PAGE_GUID, cursor="yesterday")

@@ -26,8 +26,9 @@ typed text. search also matches OneNote's handwriting recognition, which finds p
 Typical flow: list_sections, list_pages, recent_pages or search to find a page ID; get_page_overview
 to see the whole page small; then get_page_image (part 1, 2, ...) to read it.
 current_page shows what the user is writing right now, and get_page_changes only what they wrote
-recently (since="15m"). wait_for_edits waits for them to write and then pause, to follow along. get_page_versions lists a page's saved versions, and the image tools take
-version= to show an older one, erased work included. To read small writing, call get_page_region
+recently (since="15m"). wait_for_edits waits for them to write and then pause: use it to monitor
+what they write or draw and give just-in-time feedback. get_page_versions lists a page's saved
+versions, and the image tools take version= to show an older one, erased work included. To read small writing, call get_page_region
 with a rectangle in pixels of the zoom 1 part image, and a zoom for its quality.
 If a result starts with a NOTICE FOR CLAUDE, relay it to the user. If an image result has
 behind_latest_edit, the image may lack the page's latest edit: tell the user, as it says."""
@@ -683,8 +684,10 @@ def _watched(page_id: str) -> tuple[Path | None, Page | None, dict]:
 
 @mcp.tool(structured_output=False)
 def wait_for_edits(page_id: str = "", quiet_seconds: float = 20, timeout_seconds: float = 120, zoom: float = 1.5) -> list:
-    """Waits for the user to write, then for them to stop, and returns what they wrote: use it to
-    follow along while they work (checking each step of a problem, say) without polling.
+    """Waits for the user to write, then for them to stop, and returns what they wrote or drew.
+    Use it to monitor what the user is writing or drawing as they work, without polling, and to
+    give just-in-time feedback: check each step of a problem as they finish it, catch a mistake
+    before they build on it, or answer once they pause.
     It waits until ink on the page changes after this call starts, then until the user has not
     edited for quiet_seconds (5 to 600, default 20; raised to the copier's copy interval plus a
     little when shorter): no new edit seen for that long and the newest edit at least that old. Then it returns the change like get_page_changes (new ink in
